@@ -248,3 +248,173 @@ fn yaw_works_on_ground_in_gps_and_acro() {
         assert!(s[3] < 0.5, "mode {mode}: lifted off, z {}", s[3]);
     }
 }
+
+// ------------------------------------------------------------------ combat
+
+use crate::combat::{pn_accel, Missile, MissileParams, Target};
+
+const WORLD: &str = r#"{"world":{"terrain_max_height_m":0.0,"obstacles":[
+    {"kind":"building","x":60,"y":0,"radius":0,"height":40,"half_x":10,"half_y":10},
+    {"kind":"building","x":-70,"y":40,"radius":0,"height":30,"half_x":8,"half_y":14},
+    {"kind":"tree","x":20,"y":70,"radius":2,"height":25},
+    {"kind":"tree","x":-30,"y":-60,"radius":3,"height":35},
+    {"kind":"box","x":0,"y":-90,"radius":0,"height":12,"half_x":6,"half_y":6}]},
+    "environment":{"wind":{"wind_vec":[0,0,0]}}}"#;
+
+fn world() -> GameSim {
+    GameSim::new(WORLD, 11).unwrap()
+}
+
+fn miss_distance(params: MissileParams, break_turn: bool) -> f64 {
+    let dt = 0.002;
+    let mut m = Missile::new(1, 1, DVec3::ZERO, DVec3::new(100.0, 0.0, 0.0), Target::Player, params);
+    let mut tp = DVec3::new(500.0, 0.0, 0.0);
+    let mut tv = DVec3::new(0.0, 25.0, 0.0);
+    let mut best = f64::MAX;
+    for _ in 0..(12.0 / dt) as usize {
+        let range = (tp - m.pos).length();
+        if break_turn && range < 160.0 {
+            // hard break: 25 m/s^2 perpendicular to the line of sight (horizontal)
+            let los = (tp - m.pos).normalize();
+            let side = DVec3::new(-los.y, los.x, 0.0);
+            tv += side * 25.0 * dt;
+        }
+        m.step(Some((tp, tv)), dt);
+        tp += tv * dt;
+        best = best.min((tp - m.pos).length());
+        if (tp - m.pos).length() > best + 30.0 {
+            break;
+        }
+    }
+    best
+}
+
+#[test]
+fn pn_intercepts_constant_velocity_target() {
+    let mut p = MissileParams::player();
+    p.fuse = 4.0;
+    let d = miss_distance(p, false);
+    assert!(d < 4.0, "miss {d}");
+    let a = pn_accel(DVec3::ZERO, DVec3::X * 100.0, DVec3::new(100.0, 0.0, 0.0), DVec3::ZERO, 3.5, 1e3);
+    assert!(a.length() < 1e-9, "no rotation, no accel");
+}
+
+#[test]
+fn break_turn_dodges_missile() {
+    let straight = miss_distance(MissileParams::enemy(), false);
+    let broke = miss_distance(MissileParams::enemy(), true);
+    assert!(straight < 3.5, "unmanoeuvring target must be hit: {straight}");
+    assert!(broke > 5.0, "break turn should dodge: {broke}");
+}
+
+#[test]
+fn enemies_never_enter_obstacles_60s() {
+    let mut sim = world();
+    lift_to(&mut sim, 20.0);
+    sim.set_mode(1).unwrap();
+    sim.spawn_enemies(
+        r#"[{"type":"hunter","x":120,"y":10,"z":20,"difficulty":2},{"type":"hunter","x":-100,"y":-30,"z":15,"difficulty":1},
+            {"type":"courier","x":40,"y":60,"z":10,"difficulty":0},{"type":"hunter","x":0,"y":-120,"z":20,"difficulty":0}]"#,
+    )
+    .unwrap();
+    let mut moved = 0.0f64;
+    for k in 0..(60.0 / 0.002) as usize {
+        if k % 500 == 0 {
+            let f = k as f64 / 500.0;
+            sim.set_input(0.5, 0.0, (f * 0.9).sin() * 0.6, (f * 0.5).cos() * 0.5);
+        }
+        sim.step(1);
+        for e in &sim.combat.enemies {
+            moved = moved.max(e.pos.length());
+            for (i, o) in sim.obstacles.items.iter().enumerate() {
+                let top = sim.obstacles.top(i);
+                let inside = footprint_dist(o, e.pos.x, e.pos.y) <= 0.0 && e.pos.z <= top && e.pos.z >= top - o.height;
+                assert!(!inside, "enemy {} inside obstacle {i} at {:?} (k={k})", e.id, e.pos);
+            }
+        }
+    }
+    assert!(moved > 20.0, "enemies should have moved: {moved}");
+}
+
+#[test]
+fn building_blocks_los() {
+    let sim = world();
+    let env = combat::Env { obs: &sim.obstacles, terr: &sim.terrain, size: 1000.0 };
+    assert!(!env.los(DVec3::new(30.0, 0.0, 10.0), DVec3::new(100.0, 0.0, 10.0)), "building at x=60 blocks");
+    assert!(env.los(DVec3::new(30.0, 0.0, 60.0), DVec3::new(100.0, 0.0, 60.0)), "over the roof is clear");
+    assert!(env.los(DVec3::new(30.0, 30.0, 10.0), DVec3::new(100.0, 30.0, 10.0)));
+}
+
+#[test]
+fn projectile_stops_at_obstacle() {
+    let mut sim = world();
+    sim.state.pos = DVec3::new(30.0, 0.0, 10.0);
+    sim.spawn_enemies(r#"[{"type":"hunter","x":110,"y":0,"z":10,"difficulty":0}]"#).unwrap();
+    sim.combat.enemies[0].wp = sim.combat.enemies[0].pos;
+    sim.fire_gun(1.0, 0.0, 0.0);
+    sim.step(600);
+    assert!(sim.combat.bullets.is_empty());
+    assert_eq!(sim.combat.enemies[0].hp, 100.0, "shielded by the building");
+    let ev: Value = serde_json::from_str(&sim.drain_events_json()).unwrap();
+    let imp = ev.as_array().unwrap().iter().find(|e| e["t"] == "impact").expect("impact event");
+    assert_eq!(imp["k"], 0);
+    assert!(imp["x"].as_f64().unwrap() < 55.0, "stopped at the wall: {imp}");
+    // Clear shot at a stationary enemy does hit.
+    let mut sim = flat();
+    sim.state.pos = DVec3::new(0.0, 0.0, 10.0);
+    sim.spawn_enemies(r#"[{"type":"hunter","x":60,"y":0,"z":10,"difficulty":0}]"#).unwrap();
+    sim.combat.enemies[0].wp = sim.combat.enemies[0].pos;
+    sim.fire_gun(1.0, 0.0, 0.0);
+    sim.step(300);
+    assert!(sim.combat.enemies[0].hp < 100.0, "hit expected");
+}
+
+#[test]
+fn replay_deterministic_with_combat() {
+    let mut a = world();
+    a.set_mode(1).unwrap();
+    a.set_input(0.6, 0.0, 0.0, 0.0);
+    a.spawn_enemies(r#"[{"type":"hunter","x":100,"y":50,"z":30,"difficulty":2},{"type":"courier","x":-60,"y":-40,"z":20,"difficulty":1}]"#).unwrap();
+    for k in 0..60u32 {
+        let f = k as f64;
+        a.set_input(0.55, 0.0, (f * 0.3).sin() * 0.4, (f * 0.2).cos() * 0.3);
+        a.set_aim((f * 0.1).cos(), (f * 0.1).sin(), 0.1);
+        if k % 3 == 0 {
+            a.fire_gun((f * 0.1).cos(), (f * 0.1).sin(), 0.1);
+        }
+        if k == 20 || k == 40 {
+            a.fire_missile(1.0, 0.0, 0.1);
+        }
+        if k == 30 {
+            a.fire_flare();
+        }
+        a.step(97);
+    }
+    let rec = a.recording_json();
+    let mut b = GameSim::replay(&rec).unwrap();
+    for _ in 0..(60 * 97) {
+        b.step(1);
+    }
+    let bits = |v: Vec<f64>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(a.state()), bits(b.state()));
+    assert_eq!(bits(a.entities()), bits(b.entities()));
+    assert_eq!(rec, b.recording_json());
+    assert!(!a.entities().is_empty());
+}
+
+#[test]
+fn border_pushes_back() {
+    let mut sim = flat();
+    lift_to(&mut sim, 30.0);
+    sim.state.pos.x = 450.0;
+    sim.state.vel.x = 15.0;
+    sim.set_input(0.5, 0.0, 1.0, 0.0); // keep pitching forward (+x)
+    let mut maxx = 0.0f64;
+    run(&mut sim, 20.0);
+    maxx = maxx.max(sim.state.pos.x);
+    assert!(maxx <= 500.0 + 1e-9, "never beyond hard limit: {maxx}");
+    assert!(sim.outside_border() || sim.state.pos.x > 440.0);
+    sim.set_input(0.5, 0.0, 0.0, 0.0);
+    run(&mut sim, 30.0);
+    assert!(sim.state.pos.x < 470.0, "pushed back: {}", sim.state.pos.x);
+}

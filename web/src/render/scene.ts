@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import {
   parseObstacles,
   parseTerrainGrid,
-  sampleTerrainHeight,
+  sampleMeshHeight,
   type TerrainGrid,
 } from '../sim/obstacles';
 import {
@@ -15,12 +15,43 @@ import {
 } from '../sim/protocol';
 import type { PadSite, WorldMeta } from '../game/world';
 import { simPosToThree, simQuatToThreeMesh } from './coords';
+import { CSM } from 'three/examples/jsm/csm/CSM.js';
+import { QUALITY, type QualityConfig } from './quality';
+import { SkyRig } from './sky';
+import { PostFx } from './post';
+import {
+  createTerrainMaterial,
+  getTerrainTextures,
+  setTextureAnisotropy,
+} from './terrainMaterial';
+import {
+  buildingUniforms,
+  createBuildingMaterial,
+  createCanopyMaterial,
+  createConiferCanopyGeometry,
+  createRockGeometry,
+  createTrunkGeometry,
+  createTrunkMaterial,
+  windUniforms,
+  type OnBeforeCompile,
+} from './vegetation';
+import { createWaterMaterial, waterUniforms } from './water';
 
 const SKY_COLOR = 0x9db4c8;
 const FOG_DENSITY = 0.00145;
 
+/** Distance from the drone origin down to the bottom of its landing legs. */
+const LEG_DROP = 0.075;
+const PAD_TOP_M = 0.14;
+const PAD_RADIUS_M = 4.2;
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function smoothstep01(e0: number, e1: number, x: number): number {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
 }
 
 export class DroneScene {
@@ -46,6 +77,22 @@ export class DroneScene {
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
 
+  // Phase D graphics: sky, shadows, post
+  private skyRig!: SkyRig;
+  private quality: QualityConfig = QUALITY.medium;
+  private preset: GraphicsPreset = 'medium';
+  private csm: CSM | null = null;
+  private csmDirty = true;
+  private postFx: PostFx | null = null;
+  private postCamera: THREE.Camera | null = null;
+  private pixelRatioCap = 2;
+  private todInit = false;
+  private elapsed = 0;
+  /** Materials with their own onBeforeCompile (terrain, trees, buildings, water). */
+  private readonly customCompile = new WeakMap<THREE.Material, OnBeforeCompile>();
+  /** Lit materials currently patched for CSM. */
+  private readonly csmApplied = new Set<THREE.Material>();
+
   private readonly worldGroup = new THREE.Group();
   private readonly missionGroup = new THREE.Group();
   private terrainGrid: TerrainGrid | null = null;
@@ -65,6 +112,11 @@ export class DroneScene {
   private readonly fpvMount = new THREE.Group();
   private readonly rotors: THREE.Object3D[] = [];
   private statusLedMat!: THREE.MeshBasicMaterial;
+
+  // Border wall + distant skirt
+  private borderWalls: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial; axis: 'x' | 'y'; sign: number }> = [];
+  private borderHalfM = 460;
+  private pads: Array<{ x: number; y: number; h: number }> = [];
 
   // Chase camera spring state
   private readonly chasePos = new THREE.Vector3(0, 4, 8);
@@ -98,8 +150,8 @@ export class DroneScene {
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 0.62;
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
@@ -127,6 +179,9 @@ export class DroneScene {
     this.scene.add(this.missionGroup);
     this.initMissionVisualObjects();
     this.buildFlatFallbackTerrain();
+    this.applyQuality('medium');
+    this.skyRig.setTarget('midday', true);
+    this.applyAtmosphere();
 
     window.addEventListener('resize', this.handleResize);
   }
@@ -135,6 +190,10 @@ export class DroneScene {
     window.removeEventListener('resize', this.handleResize);
     this.clearWorldGroup();
     this.clearMissionGroup();
+    this.teardownCsm();
+    this.postFx?.dispose();
+    this.postFx = null;
+    this.skyRig.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);
@@ -162,6 +221,9 @@ export class DroneScene {
     this.mapCamera.top = orthoHalf;
     this.mapCamera.bottom = -orthoHalf;
     this.mapCamera.updateProjectionMatrix();
+
+    this.postFx?.setSize(w, h);
+    this.csmDirty = true;
   };
 
   private setupLights(): void {
@@ -180,8 +242,13 @@ export class DroneScene {
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.35;
     this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.skyRig = new SkyRig(this.renderer);
+    this.scene.add(this.skyRig.mesh);
   }
 
   private buildDroneModel(): void {
@@ -223,7 +290,7 @@ export class DroneScene {
 
     // X-frame arms & motors
     const armAngles = [Math.PI * 0.25, -Math.PI * 0.25, Math.PI * 0.75, -Math.PI * 0.75];
-    const armLen = 0.26;
+    const armLen = 0.2; // prop tips reach ~0.3 m = engine DRONE_RADIUS_M
     for (let i = 0; i < 4; i++) {
       const ang = armAngles[i];
       const arm = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.018, armLen * 2), carbonMat);
@@ -248,6 +315,18 @@ export class DroneScene {
       this.rotors.push(propGroup);
     }
 
+    // Landing legs: skids reach LEG_DROP below the body centre
+    for (const sx of [-1, 1]) {
+      const skid = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.014, 0.24), carbonMat);
+      skid.position.set(sx * 0.085, -LEG_DROP + 0.007, 0);
+      this.droneRoot.add(skid);
+      for (const sz of [-1, 1]) {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.012, LEG_DROP - 0.02, 0.012), carbonMat);
+        strut.position.set(sx * 0.085, -(LEG_DROP - 0.02) / 2 - 0.01, sz * 0.09);
+        this.droneRoot.add(strut);
+      }
+    }
+
     // FPV camera mount slightly forward of nose so fuselage does not block center view
     this.fpvMount.position.set(0, 0.05, -0.15);
     this.fpvMount.rotation.x = THREE.MathUtils.degToRad(this.uptiltDeg);
@@ -258,10 +337,13 @@ export class DroneScene {
   }
 
   private clearWorldGroup(): void {
+    this.borderWalls = [];
+    this.pads = [];
     while (this.worldGroup.children.length > 0) {
       const child = this.worldGroup.children[0];
       this.worldGroup.remove(child);
       if (child instanceof THREE.Mesh || child instanceof THREE.InstancedMesh) {
+        this.forgetMaterials(child.material);
         child.geometry.dispose();
         if (Array.isArray(child.material)) {
           for (const m of child.material) m.dispose();
@@ -381,7 +463,7 @@ export class DroneScene {
 
     if (activePad) {
       const padH = this.terrainGrid
-        ? sampleTerrainHeight(this.terrainGrid, activePad.x, activePad.y)
+        ? sampleMeshHeight(this.terrainGrid, activePad.x, activePad.y)
         : 0;
       if (this.beaconMesh) {
         simPosToThree(activePad.x, activePad.y, padH + 27, this.beaconMesh.position);
@@ -393,7 +475,7 @@ export class DroneScene {
 
     if (zone && zone.showCircle && this.mapSearchCircleMesh && this.mapSearchBorderMesh) {
       const cz = this.terrainGrid
-        ? sampleTerrainHeight(this.terrainGrid, zone.x, zone.y)
+        ? sampleMeshHeight(this.terrainGrid, zone.x, zone.y)
         : 0;
       const yPos = Math.max(cz, this.worldMeta?.lake.waterLevelZ ?? 0) + 18;
       simPosToThree(zone.x, zone.y, yPos, this.mapSearchCircleMesh.position);
@@ -422,13 +504,15 @@ export class DroneScene {
   }
 
   private addPadDisc(xSim: number, ySim: number, padHeight: number, isLaunch = false): void {
-    const padGeo = new THREE.CylinderGeometry(4.2, 4.6, 0.14, 24);
+    this.pads.push({ x: xSim, y: ySim, h: padHeight + PAD_TOP_M });
+    // Extend the disc 1.2 m downward so it stays embedded on slopes; top surface at padHeight + PAD_TOP_M.
+    const padGeo = new THREE.CylinderGeometry(PAD_RADIUS_M, 4.6, 1.2 + PAD_TOP_M, 24);
     const padMat = new THREE.MeshStandardMaterial({
       color: isLaunch ? 0x2e363f : 0x39434d,
       roughness: 0.85,
     });
     const pad = new THREE.Mesh(padGeo, padMat);
-    simPosToThree(xSim, ySim, padHeight + 0.07, pad.position);
+    simPosToThree(xSim, ySim, padHeight + PAD_TOP_M - (1.2 + PAD_TOP_M) / 2, pad.position);
     pad.receiveShadow = true;
     this.worldGroup.add(pad);
 
@@ -440,8 +524,128 @@ export class DroneScene {
       opacity: isLaunch ? 1.0 : 0.65,
     });
     const ring = new THREE.Mesh(ringGeo, ringMat);
-    simPosToThree(xSim, ySim, padHeight + 0.15, ring.position);
+    simPosToThree(xSim, ySim, padHeight + PAD_TOP_M + 0.02, ring.position);
     this.worldGroup.add(ring);
+  }
+
+  private buildBorderAndSkirt(grid: TerrainGrid | null, meta: WorldMeta | null): void {
+    const sizeM = grid?.size_m ?? meta?.sizeM ?? 1000;
+    const B = 0.46 * sizeM;
+    this.borderHalfM = B;
+    const wallH = 160;
+    const defs: Array<{ axis: 'x' | 'y'; sign: number }> = [
+      { axis: 'x', sign: 1 },
+      { axis: 'x', sign: -1 },
+      { axis: 'y', sign: 1 },
+      { axis: 'y', sign: -1 },
+    ];
+    for (const d of defs) {
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        fog: false,
+        uniforms: { uTime: { value: 0 }, uStrength: { value: 0 } },
+        vertexShader:
+          'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+        fragmentShader: `
+          varying vec2 vUv; uniform float uTime; uniform float uStrength;
+          void main(){
+            float bands = 0.5 + 0.5 * sin((vUv.y * 40.0 - uTime * 1.6) + vUv.x * 120.0);
+            float grid = step(0.94, fract(vUv.x * 160.0)) + step(0.94, fract(vUv.y * 24.0));
+            float fadeTop = smoothstep(1.0, 0.45, vUv.y);
+            float a = (0.10 + 0.18 * bands + 0.25 * clamp(grid, 0.0, 1.0)) * fadeTop * uStrength;
+            gl_FragColor = vec4(1.0, 0.36, 0.2, a);
+          }`,
+      });
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2 * B, wallH), mat);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 5;
+      if (d.axis === 'x') {
+        mesh.rotation.y = Math.PI / 2;
+        mesh.position.set(d.sign * B, wallH * 0.5 - 30, 0);
+      } else {
+        mesh.position.set(0, wallH * 0.5 - 30, -d.sign * B);
+      }
+      this.worldGroup.add(mesh);
+      this.borderWalls.push({ mesh, mat, axis: d.axis, sign: d.sign });
+    }
+
+    // Distant hills skirt beyond the terrain edge so the horizon is not empty.
+    const half = sizeM * 0.5;
+    const segs = 160;
+    const rings = 7;
+    const reach = 1400;
+    const pos: number[] = [];
+    const col: number[] = [];
+    const idx: number[] = [];
+    for (let r = 0; r <= rings; r++) {
+      const f = r / rings;
+      const radius = half + f * f * reach;
+      for (let s = 0; s < segs; s++) {
+        const th = (s / segs) * Math.PI * 2;
+        const dx = Math.cos(th);
+        const dy = Math.sin(th);
+        const m = Math.max(Math.abs(dx), Math.abs(dy));
+        const x = (dx / m) * radius;
+        const y = (dy / m) * radius;
+        const edgeH = grid ? sampleMeshHeight(grid, x, y) : 0;
+        const noise =
+          Math.sin(x * 0.006 + 1.3) * Math.cos(y * 0.005) * 0.5 +
+          Math.sin(x * 0.013 - y * 0.011) * 0.3 +
+          Math.sin(y * 0.021 + x * 0.007) * 0.2;
+        const rise = Math.min(1, f * 2.2);
+        const h =
+          r === 0
+            ? edgeH - 0.3
+            : edgeH * (1 - rise) + (edgeH + 18 + 55 * (0.5 + noise)) * rise * (0.3 + f);
+        pos.push(x, h, -y);
+        const t = clamp(h / 90, 0, 1);
+        col.push(0.2 + t * 0.14, 0.27 + t * 0.1, 0.2 + t * 0.12);
+      }
+    }
+    for (let r = 0; r < rings; r++) {
+      for (let s = 0; s < segs; s++) {
+        const s2 = (s + 1) % segs;
+        const a = r * segs + s;
+        const b = r * segs + s2;
+        const c2 = (r + 1) * segs + s;
+        const d2 = (r + 1) * segs + s2;
+        idx.push(a, b, c2, b, d2, c2);
+      }
+    }
+    const skirtGeo = new THREE.BufferGeometry();
+    skirtGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    skirtGeo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    skirtGeo.setIndex(idx);
+    skirtGeo.computeVertexNormals();
+    const skirt = new THREE.Mesh(
+      skirtGeo,
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, side: THREE.DoubleSide }),
+    );
+    skirt.receiveShadow = false;
+    this.worldGroup.add(skirt);
+  }
+
+  /** Rendered ground height (terrain mesh or pad top) used to keep the drone out of the ground. */
+  private groundAt(xSim: number, ySim: number): number {
+    let h = sampleMeshHeight(this.terrainGrid, xSim, ySim);
+    for (const p of this.pads) {
+      if (Math.hypot(xSim - p.x, ySim - p.y) <= PAD_RADIUS_M && p.h > h) h = p.h;
+    }
+    return h;
+  }
+
+  private updateBorderWalls(xSim: number, ySim: number): void {
+    const t = performance.now() * 0.001;
+    for (const w of this.borderWalls) {
+      // distance to this wall along its axis (negative when beyond it)
+      const d = this.borderHalfM - w.sign * (w.axis === 'x' ? xSim : ySim);
+      const strength = clamp(1 - d / 90, 0, 1);
+      w.mat.uniforms.uTime.value = t;
+      w.mat.uniforms.uStrength.value = strength;
+      w.mesh.visible = strength > 0.001;
+    }
   }
 
   loadWorld(terrainJson: string, obstaclesJson: string, meta: WorldMeta | null = null): void {
@@ -455,76 +659,77 @@ export class DroneScene {
       this.buildFlatFallbackTerrain();
     } else {
       const { size_m, n, heights } = grid;
-      const geo = new THREE.PlaneGeometry(size_m, size_m, n - 1, n - 1);
-      geo.rotateX(-Math.PI / 2);
-
-      const posAttr = geo.attributes.position as THREE.BufferAttribute;
-      const colors = new Float32Array(posAttr.count * 3);
+      const geo = new THREE.BufferGeometry();
+      const step = size_m / (n - 1);
+      const positions = new Float32Array(n * n * 3);
+      const splat = new Float32Array(n * n * 2); // x = lake sand mask, y = town/dirt mask
       const half = size_m * 0.5;
-      const c = new THREE.Color();
 
-      for (let i = 0; i < posAttr.count; i++) {
-        const vx = posAttr.getX(i);
-        const vz = posAttr.getZ(i);
-        const xSim = vx;
-        const ySim = -vz;
-        const col = clamp(Math.round(((vx + half) / size_m) * (n - 1)), 0, n - 1);
-        const row = clamp(Math.round(((-vz + half) / size_m) * (n - 1)), 0, n - 1);
-        const h = heights[row * n + col] ?? 0;
-        posAttr.setY(i, h);
+      for (let row = 0; row < n; row++) {
+        for (let col = 0; col < n; col++) {
+          const i = row * n + col;
+          const xSim = -half + col * step;
+          const ySim = -half + row * step;
+          const h = heights[i] ?? 0;
+          positions[i * 3] = xSim;
+          positions[i * 3 + 1] = h;
+          positions[i * 3 + 2] = -ySim;
 
-        // Elevation + landmark-based terrain shading
-        const t = clamp((h + 18) / 42, 0, 1);
-        c.setRGB(0.22 + t * 0.16, 0.31 + t * 0.14, 0.21 + t * 0.12);
-
-        if (meta) {
-          const dLake = Math.hypot(xSim - meta.lake.x, ySim - meta.lake.y);
-          if (dLake < meta.lake.radius + 14 && h <= meta.lake.waterLevelZ + 1.4) {
-            // Sandy / muddy shoreline & lakebed
-            c.setRGB(0.36, 0.34, 0.26);
-          } else {
-            const dTown = Math.hypot(xSim - meta.town.x, ySim - meta.town.y);
-            if (dTown < meta.town.radius + 6) {
-              c.setRGB(0.29, 0.31, 0.31);
+          // Soft material masks consumed by the layered terrain shader (heights stay untouched).
+          if (meta) {
+            const dLake = Math.hypot(xSim - meta.lake.x, ySim - meta.lake.y);
+            if (dLake < meta.lake.radius + 24) {
+              splat[i * 2] = 1 - smoothstep01(meta.lake.waterLevelZ + 0.2, meta.lake.waterLevelZ + 2.6, h);
             }
+            const dTown = Math.hypot(xSim - meta.town.x, ySim - meta.town.y);
+            splat[i * 2 + 1] = 0.9 * (1 - smoothstep01(meta.town.radius - 4, meta.town.radius + 10, dTown));
           }
         }
-
-        colors[i * 3] = c.r;
-        colors[i * 3 + 1] = c.g;
-        colors[i * 3 + 2] = c.b;
       }
 
-      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      // Triangles split along (col+1,row)-(col,row+1); sampleMeshHeight mirrors this exactly.
+      const indices = new Uint32Array((n - 1) * (n - 1) * 6);
+      let k = 0;
+      for (let row = 0; row < n - 1; row++) {
+        for (let col = 0; col < n - 1; col++) {
+          const v00 = row * n + col;
+          const v10 = v00 + 1;
+          const v01 = v00 + n;
+          const v11 = v01 + 1;
+          indices[k++] = v00;
+          indices[k++] = v10;
+          indices[k++] = v01;
+          indices[k++] = v10;
+          indices[k++] = v11;
+          indices[k++] = v01;
+        }
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+      geo.setAttribute('aSplat', new THREE.BufferAttribute(splat, 2));
       geo.computeVertexNormals();
 
-      const mat = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.94,
-        metalness: 0.02,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
+      const terrain = createTerrainMaterial();
+      this.customCompile.set(terrain.material, terrain.onBeforeCompile);
+      this.applyTerrainDetail(terrain.material);
+      const mesh = new THREE.Mesh(geo, terrain.material);
       mesh.receiveShadow = true;
       this.worldGroup.add(mesh);
 
       // Launch pad at origin + contract pad discs
-      this.addPadDisc(0, 0, sampleTerrainHeight(grid, 0, 0), true);
+      this.addPadDisc(0, 0, sampleMeshHeight(grid, 0, 0), true);
       if (meta) {
         for (const pad of meta.pads) {
-          this.addPadDisc(pad.x, pad.y, sampleTerrainHeight(grid, pad.x, pad.y), false);
+          this.addPadDisc(pad.x, pad.y, sampleMeshHeight(grid, pad.x, pad.y), false);
         }
 
         // Lake water plane at lake level
-        const waterGeo = new THREE.CircleGeometry(meta.lake.radius + 16, 40);
+        const waterGeo = new THREE.CircleGeometry(meta.lake.radius + 16, 96);
         waterGeo.rotateX(-Math.PI / 2);
-        const waterMat = new THREE.MeshStandardMaterial({
-          color: 0x1b5e7a,
-          roughness: 0.14,
-          metalness: 0.38,
-          transparent: true,
-          opacity: 0.82,
-        });
-        const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+        const water = createWaterMaterial(meta.lake.x, -meta.lake.y, meta.lake.radius + 16);
+        this.customCompile.set(water.material, water.onBeforeCompile);
+        const waterMesh = new THREE.Mesh(waterGeo, water.material);
         simPosToThree(meta.lake.x, meta.lake.y, meta.lake.waterLevelZ, waterMesh.position);
         waterMesh.receiveShadow = true;
         this.worldGroup.add(waterMesh);
@@ -534,23 +739,27 @@ export class DroneScene {
     const { trees, boxes, rocks } = parseObstacles(obstaclesJson, this.terrainGrid);
 
     if (trees.length > 0) {
-      const trunkGeo = new THREE.CylinderGeometry(1, 1.15, 1, 7);
-      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4e392a, roughness: 0.95 });
+      // Instance transforms below are unchanged (positions/radii/heights = obstacle data); only the
+      // unit meshes are richer: tapered trunk + 5-tier conifer canopy that stays inside the unit volume.
+      const trunkGeo = createTrunkGeometry();
+      const trunkMat = createTrunkMaterial();
       const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, trees.length);
       trunkInst.castShadow = true;
       trunkInst.receiveShadow = true;
 
-      const canopyGeo = new THREE.ConeGeometry(1, 1, 8);
-      const canopyMat = new THREE.MeshStandardMaterial({ color: 0x26482b, roughness: 0.88 });
-      const canopyInst = new THREE.InstancedMesh(canopyGeo, canopyMat, trees.length);
+      const canopyGeo = createConiferCanopyGeometry();
+      const canopy = createCanopyMaterial(true);
+      this.customCompile.set(canopy.material, canopy.onBeforeCompile);
+      const canopyInst = new THREE.InstancedMesh(canopyGeo, canopy.material, trees.length);
       canopyInst.castShadow = true;
       canopyInst.receiveShadow = true;
 
       const dummy = new THREE.Object3D();
+      const treeTint = new THREE.Color();
       for (let i = 0; i < trees.length; i++) {
         const tr = trees[i];
         simPosToThree(tr.x, tr.y, tr.z + tr.trunkHeight * 0.5, dummy.position);
-        dummy.rotation.set(0, 0, 0);
+        dummy.rotation.set(0, i * 2.399, 0);
         dummy.scale.set(tr.trunkRadius, tr.trunkHeight, tr.trunkRadius);
         dummy.updateMatrix();
         trunkInst.setMatrixAt(i, dummy.matrix);
@@ -558,27 +767,29 @@ export class DroneScene {
         simPosToThree(
           tr.x,
           tr.y,
-          tr.z + tr.trunkHeight + tr.canopyHeight * 0.42,
+          tr.z + tr.trunkHeight * 0.6 + tr.canopyHeight * 0.5,
           dummy.position,
         );
         dummy.scale.set(tr.canopyRadius, tr.canopyHeight, tr.canopyRadius);
         dummy.updateMatrix();
         canopyInst.setMatrixAt(i, dummy.matrix);
+        const j1 = Math.abs(Math.sin(i * 12.9898)) % 1;
+        const j2 = Math.abs(Math.sin(i * 78.233)) % 1;
+        treeTint.setRGB(0.78 + 0.3 * j1, 0.82 + 0.22 * j2, 0.72 + 0.2 * j1 * j2);
+        canopyInst.setColorAt(i, treeTint);
       }
 
       trunkInst.instanceMatrix.needsUpdate = true;
       canopyInst.instanceMatrix.needsUpdate = true;
+      if (canopyInst.instanceColor) canopyInst.instanceColor.needsUpdate = true;
       this.worldGroup.add(trunkInst, canopyInst);
     }
 
     if (boxes.length > 0) {
       const boxGeo = new THREE.BoxGeometry(1, 1, 1);
-      const boxMat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.82,
-        metalness: 0.12,
-      });
-      const boxInst = new THREE.InstancedMesh(boxGeo, boxMat, boxes.length);
+      const facade = createBuildingMaterial();
+      this.customCompile.set(facade.material, facade.onBeforeCompile);
+      const boxInst = new THREE.InstancedMesh(boxGeo, facade.material, boxes.length);
       boxInst.castShadow = true;
       boxInst.receiveShadow = true;
 
@@ -601,11 +812,12 @@ export class DroneScene {
     }
 
     if (rocks.length > 0) {
-      const rockGeo = new THREE.CylinderGeometry(0.88, 1.0, 1, 10);
+      const rockGeo = createRockGeometry();
       const rockMat = new THREE.MeshStandardMaterial({
-        color: 0x6b6f73,
-        roughness: 0.92,
-        metalness: 0.05,
+        color: 0xb8b4ae,
+        map: getTerrainTextures().rock,
+        roughness: 0.93,
+        metalness: 0.02,
       });
       const rockInst = new THREE.InstancedMesh(rockGeo, rockMat, rocks.length);
       rockInst.castShadow = true;
@@ -623,6 +835,9 @@ export class DroneScene {
       rockInst.instanceMatrix.needsUpdate = true;
       this.worldGroup.add(rockInst);
     }
+
+    this.buildBorderAndSkirt(grid, meta);
+    this.applyAtmosphere();
 
     // Re-apply mission visuals onto newly loaded terrain heights
     this.setMissionVisuals(this.currentTargetZone, this.activePad, this.activeVerb);
@@ -684,54 +899,291 @@ export class DroneScene {
     }
   }
 
+  private terrainMat: THREE.MeshStandardMaterial | null = null;
+  private lastCam: THREE.Camera | null = null;
+  private qualityApplied = false;
+
   setTimeOfDay(tod: TimeOfDay): void {
-    if (tod === 'dawn') {
-      const sky = 0xd29c82;
-      (this.scene.background as THREE.Color).setHex(sky);
-      if (this.scene.fog instanceof THREE.FogExp2) {
-        this.scene.fog.color.setHex(sky);
-      }
-      this.hemiLight.color.setHex(0xf3cbb0);
-      this.hemiLight.groundColor.setHex(0x2d3238);
-      this.hemiLight.intensity = 0.65;
-      this.sunLight.color.setHex(0xffb570);
-      this.sunLight.intensity = 1.35;
-      this.sunLight.position.set(230, 88, -165);
-      this.renderer.toneMappingExposure = 1.0;
-    } else if (tod === 'dusk') {
-      const sky = 0x4b5f75;
-      (this.scene.background as THREE.Color).setHex(sky);
-      if (this.scene.fog instanceof THREE.FogExp2) {
-        this.scene.fog.color.setHex(sky);
-      }
-      this.hemiLight.color.setHex(0x8da6c0);
-      this.hemiLight.groundColor.setHex(0x1f242c);
-      this.hemiLight.intensity = 0.56;
-      this.sunLight.color.setHex(0xff9252);
-      this.sunLight.intensity = 1.15;
-      this.sunLight.position.set(-235, 68, 155);
-      this.renderer.toneMappingExposure = 0.96;
-    } else {
-      (this.scene.background as THREE.Color).setHex(SKY_COLOR);
-      if (this.scene.fog instanceof THREE.FogExp2) {
-        this.scene.fog.color.setHex(SKY_COLOR);
-      }
-      this.hemiLight.color.setHex(0xd9e8f5);
-      this.hemiLight.groundColor.setHex(0x3b4236);
-      this.hemiLight.intensity = 0.75;
-      this.sunLight.color.setHex(0xfff4e0);
-      this.sunLight.intensity = 1.55;
-      this.sunLight.position.set(160, 260, 140);
-      this.renderer.toneMappingExposure = 1.05;
-    }
+    // First call snaps; later changes ease (sun elevation, sky scattering, fog, lights, env).
+    const snap = !this.todInit;
+    this.todInit = true;
+    this.skyRig.setTarget(tod, snap);
+    this.applyAtmosphere();
   }
 
-  setGraphicsSettings(pixelRatioCap: number, fogDistanceM: number, _preset: GraphicsPreset): void {
-    const cap = clamp(pixelRatioCap, 0.75, 2.5);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap));
+  setGraphicsSettings(pixelRatioCap: number, fogDistanceM: number, preset: GraphicsPreset): void {
+    this.pixelRatioCap = clamp(pixelRatioCap, 0.75, 2.5);
     if (this.scene.fog instanceof THREE.FogExp2) {
       this.scene.fog.density = 1 / clamp(fogDistanceM, 250, 2000);
     }
+    this.applyQuality(preset);
+    this.applyPixelRatio();
+  }
+
+  private applyPixelRatio(): void {
+    const pr = Math.min(window.devicePixelRatio || 1, this.pixelRatioCap, this.quality.maxPixelRatio);
+    if (Math.abs(pr - this.renderer.getPixelRatio()) > 1e-3) {
+      this.renderer.setPixelRatio(pr);
+      this.postFx?.setSize(
+        this.container.clientWidth || window.innerWidth,
+        this.container.clientHeight || window.innerHeight,
+      );
+      this.csmDirty = true;
+    }
+  }
+
+  /** Applies a quality preset: shadows (single/CSM), post chain, terrain detail, anisotropy, wind. */
+  private applyQuality(preset: GraphicsPreset): void {
+    if (this.qualityApplied && preset === this.preset) return;
+    const prevShadow = this.qualityApplied ? this.quality : null;
+    this.qualityApplied = true;
+    this.preset = preset;
+    this.quality = QUALITY[preset] ?? QUALITY.medium;
+    const q = this.quality;
+
+    if (
+      !prevShadow ||
+      prevShadow.shadows !== q.shadows ||
+      prevShadow.cascades !== q.cascades ||
+      prevShadow.shadowMapSize !== q.shadowMapSize ||
+      prevShadow.shadowFar !== q.shadowFar
+    ) {
+      this.rebuildShadows();
+    }
+    this.setPostEnabled(q.post);
+
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    const t = getTerrainTextures();
+    setTextureAnisotropy(
+      [t.grass, t.dirt, t.rock, t.sand, t.grassN, t.rockN],
+      Math.min(q.anisotropy, maxAniso),
+    );
+    if (this.terrainMat) this.applyTerrainDetail(this.terrainMat);
+    windUniforms.uWindAmp.value = q.vegetationDetail ? 0.05 : 0;
+    this.applyPixelRatio();
+    this.applyAtmosphere();
+  }
+
+  private applyTerrainDetail(mat: THREE.MeshStandardMaterial): void {
+    this.terrainMat = mat;
+    mat.defines = mat.defines || {};
+    const full = this.quality.terrainDetail === 1;
+    const has = 'TERRAIN_FULL' in mat.defines;
+    if (full && !has) {
+      mat.defines.TERRAIN_FULL = 1;
+      mat.needsUpdate = true;
+    } else if (!full && has) {
+      delete mat.defines.TERRAIN_FULL;
+      mat.needsUpdate = true;
+    }
+  }
+
+  private setPostEnabled(on: boolean): void {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    if (on && !this.postFx) {
+      const cam = this.lastCam ?? this.fpvCamera;
+      this.postFx = new PostFx(this.renderer, this.scene, cam);
+      this.postFx.setSize(w, h);
+      this.postCamera = cam;
+      this.renderer.toneMapping = THREE.NoToneMapping;
+    } else if (!on && this.postFx) {
+      this.postFx.dispose();
+      this.postFx = null;
+      this.postCamera = null;
+      this.renderer.toneMapping = THREE.AgXToneMapping;
+    }
+  }
+
+  /** Pushes the current sky/TOD state into fog, lights, environment, exposure and window glow. */
+  private applyAtmosphere(): void {
+    const s = this.skyRig.state;
+    if (this.scene.fog) this.scene.fog.color.copy(s.fog);
+    if (this.scene.background instanceof THREE.Color) this.scene.background.copy(s.fog);
+    this.hemiLight.color.copy(s.hemiSky);
+    this.hemiLight.groundColor.copy(s.hemiGround);
+    this.hemiLight.intensity = s.hemiI;
+    this.sunLight.color.copy(s.sunColor);
+    this.sunLight.intensity = s.sunI;
+    if (this.csm) {
+      this.csm.lightDirection.copy(s.sunDir).negate();
+      for (const l of this.csm.lights) {
+        l.color.copy(s.sunColor);
+        l.intensity = s.sunI;
+      }
+    }
+    this.scene.environmentIntensity = s.envI;
+    this.renderer.toneMappingExposure = this.postFx ? 1 : s.exposure;
+    this.postFx?.setExposure(s.exposure);
+    buildingUniforms.uWindows.value = s.windows;
+  }
+
+  private rebuildShadows(): void {
+    this.teardownCsm();
+    const q = this.quality;
+    const sun = this.sunLight;
+    if (q.shadows === 'csm') {
+      sun.visible = false;
+      sun.castShadow = false;
+      const cam = this.lastCam ?? this.fpvCamera;
+      this.csm = new CSM({
+        camera: cam,
+        parent: this.scene,
+        cascades: q.cascades,
+        maxFar: q.shadowFar,
+        mode: 'practical',
+        shadowMapSize: q.shadowMapSize,
+        shadowBias: -0.0004,
+        lightDirection: this.skyRig.state.sunDir.clone().negate(),
+        lightIntensity: this.skyRig.state.sunI,
+        lightNear: 1,
+        lightFar: 1500,
+        lightMargin: 250,
+      });
+      this.csmDirty = true;
+    } else {
+      sun.visible = true;
+      sun.castShadow = true;
+      if (sun.shadow.mapSize.x !== q.shadowMapSize) {
+        sun.shadow.mapSize.set(q.shadowMapSize, q.shadowMapSize);
+        sun.shadow.map?.dispose();
+        sun.shadow.map = null;
+      }
+      const d = q.shadowFar;
+      const sc = sun.shadow.camera;
+      sc.left = -d;
+      sc.right = d;
+      sc.top = d;
+      sc.bottom = -d;
+      sc.near = 10;
+      sc.far = 520;
+      sc.updateProjectionMatrix();
+      sun.shadow.normalBias = Math.max(0.1, ((2 * d) / q.shadowMapSize) * 1.5);
+    }
+  }
+
+  private teardownCsm(): void {
+    const csm = this.csm;
+    if (!csm) return;
+    for (const m of this.csmApplied) {
+      if (m.defines) {
+        delete m.defines.USE_CSM;
+        delete m.defines.CSM_CASCADES;
+        delete m.defines.CSM_FADE;
+      }
+      m.onBeforeCompile = this.customCompile.get(m) ?? (() => undefined);
+      m.needsUpdate = true;
+    }
+    this.csmApplied.clear();
+    csm.shaders.clear();
+    for (const l of csm.lights) l.shadow.dispose();
+    csm.remove();
+    this.csm = null;
+  }
+
+  private applyCsm(m: THREE.Material): void {
+    const csm = this.csm;
+    if (!csm) return;
+    csm.setupMaterial(m);
+    const csmFn = m.onBeforeCompile;
+    const custom = this.customCompile.get(m);
+    if (custom) {
+      m.onBeforeCompile = (shader, renderer) => {
+        custom(shader);
+        csmFn.call(m, shader, renderer);
+      };
+    }
+    m.needsUpdate = true;
+    this.csmApplied.add(m);
+  }
+
+  /** Every lit material in the scene (incl. combat-layer ones) must carry the CSM shader patch. */
+  private syncCsmMaterials(): void {
+    this.scene.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (m && (m as THREE.MeshStandardMaterial).isMeshStandardMaterial && !this.csmApplied.has(m)) {
+          this.applyCsm(m);
+        }
+      }
+    });
+  }
+
+  private forgetMaterials(mat: THREE.Material | THREE.Material[]): void {
+    const list = Array.isArray(mat) ? mat : [mat];
+    for (const m of list) {
+      this.csmApplied.delete(m);
+      this.csm?.shaders.delete(m);
+    }
+  }
+
+  private fixCascadeBias(): void {
+    const csm = this.csm;
+    if (!csm) return;
+    for (const l of csm.lights) {
+      const w = l.shadow.camera.right - l.shadow.camera.left;
+      l.shadow.normalBias = Math.max(0.05, (w / csm.shadowMapSize) * 1.6);
+    }
+  }
+
+  private renderFrame(cam: THREE.Camera, dt: number): void {
+    const d = clamp(dt, 0, 0.1);
+    this.lastCam = cam;
+    this.elapsed += d;
+    windUniforms.uWindTime.value = this.elapsed;
+    waterUniforms.uWTime.value = this.elapsed;
+
+    if (this.skyRig.update(d)) this.applyAtmosphere();
+    const env = this.skyRig.environment;
+    if (env !== this.scene.environment) this.scene.environment = env;
+
+    if (this.csm) {
+      this.syncCsmMaterials();
+      if (this.csm.camera !== cam) {
+        this.csm.camera = cam;
+        this.csmDirty = true;
+      }
+      if (this.csmDirty) {
+        this.csm.updateFrustums();
+        this.fixCascadeBias();
+        this.csmDirty = false;
+      }
+      cam.updateWorldMatrix(true, false);
+      this.csm.update();
+    } else {
+      const dp = this.droneRoot.position;
+      this.sunLight.target.position.copy(dp);
+      this.sunLight.target.updateMatrixWorld();
+      this.sunLight.position.copy(dp).addScaledVector(this.skyRig.state.sunDir, 220);
+    }
+
+    if (this.postFx) {
+      if (this.postCamera !== cam) {
+        this.postFx.setCamera(cam);
+        this.postCamera = cam;
+      }
+      this.postFx.render(d);
+    } else {
+      this.renderer.render(this.scene, cam);
+    }
+  }
+
+  /** Hooks for the combat layer / HUD projection (additive, no behaviour change). */
+  getThreeScene(): THREE.Scene {
+    return this.scene;
+  }
+
+  getActiveCamera(): THREE.Camera {
+    if (this.titleCinematic) return this.titleCamera;
+    if (this.cameraMode === 'chase') return this.chaseCamera;
+    if (this.cameraMode === 'map') return this.mapCamera;
+    return this.fpvCamera;
+  }
+
+  getCameraMode(): CameraMode {
+    return this.cameraMode;
   }
 
   getInterpolatedState(): Float64Array | null {
@@ -782,7 +1234,7 @@ export class DroneScene {
     const pathPos = (timeSec: number) => {
       const sx = Math.sin(timeSec * 0.11) * 140 + Math.cos(timeSec * 0.065) * 45;
       const sy = Math.cos(timeSec * 0.085) * 140 + Math.sin(timeSec * 0.055) * 45;
-      const gh = this.terrainGrid ? sampleTerrainHeight(this.terrainGrid, sx, sy) : 0;
+      const gh = this.terrainGrid ? sampleMeshHeight(this.terrainGrid, sx, sy) : 0;
       const sz = gh + 28 + Math.sin(timeSec * 0.48) * 3.2;
       return { sx, sy, sz };
     };
@@ -827,7 +1279,7 @@ export class DroneScene {
     const camX = this.tmpPos.x - fx * 6.8 + rx * (2.6 + orbitDrift);
     const camZ = this.tmpPos.z - fz * 6.8 + rz * (2.6 + orbitDrift);
     const camGround = this.terrainGrid
-      ? sampleTerrainHeight(this.terrainGrid, camX, -camZ)
+      ? sampleMeshHeight(this.terrainGrid, camX, -camZ)
       : 0;
     const camY = Math.max(this.tmpPos.y + 2.1 + Math.cos(t * 0.23) * 0.9, camGround + 6.0);
 
@@ -843,7 +1295,7 @@ export class DroneScene {
     if (this.mapSearchCircleMesh) this.mapSearchCircleMesh.visible = false;
     if (this.mapSearchBorderMesh) this.mapSearchBorderMesh.visible = false;
 
-    this.renderer.render(this.scene, this.titleCamera);
+    this.renderFrame(this.titleCamera, dt);
   }
 
   render(frameDt: number): Float64Array | null {
@@ -854,12 +1306,16 @@ export class DroneScene {
 
     const st = this.getInterpolatedState();
     if (!st) {
-      this.renderer.render(this.scene, this.chaseCamera);
+      this.renderFrame(this.chaseCamera, frameDt);
       return null;
     }
 
-    simPosToThree(st[STATE_IDX.X], st[STATE_IDX.Y], st[STATE_IDX.Z], this.tmpPos);
+    const dz = this.terrainGrid
+      ? Math.max(st[STATE_IDX.Z], this.groundAt(st[STATE_IDX.X], st[STATE_IDX.Y]) + LEG_DROP)
+      : st[STATE_IDX.Z];
+    simPosToThree(st[STATE_IDX.X], st[STATE_IDX.Y], dz, this.tmpPos);
     this.droneRoot.position.copy(this.tmpPos);
+    this.updateBorderWalls(st[STATE_IDX.X], st[STATE_IDX.Y]);
     simQuatToThreeMesh(
       st[STATE_IDX.QW],
       st[STATE_IDX.QX],
@@ -892,6 +1348,7 @@ export class DroneScene {
     if (Math.abs(this.fpvCamera.fov - this.currentFovDeg) > 0.05) {
       this.fpvCamera.fov = this.currentFovDeg;
       this.fpvCamera.updateProjectionMatrix();
+      this.csmDirty = true;
     }
 
     // Update Chase camera (spring-damped behind horizontal forward)
@@ -909,7 +1366,7 @@ export class DroneScene {
       .add(new THREE.Vector3(0, 1.9, 0));
     // Prevent chase camera from clipping below terrain
     const groundBelowCam = this.terrainGrid
-      ? sampleTerrainHeight(this.terrainGrid, this.tmpDesiredChase.x, -this.tmpDesiredChase.z)
+      ? sampleMeshHeight(this.terrainGrid, this.tmpDesiredChase.x, -this.tmpDesiredChase.z)
       : 0;
     this.tmpDesiredChase.y = Math.max(this.tmpDesiredChase.y, groundBelowCam + 1.1);
 
@@ -983,7 +1440,7 @@ export class DroneScene {
       activeCam = this.mapCamera;
     }
 
-    this.renderer.render(this.scene, activeCam);
+    this.renderFrame(activeCam, frameDt);
     return st;
   }
 }

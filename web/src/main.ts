@@ -1,9 +1,25 @@
 import './styles/main.css';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import * as THREE from 'three';
 import { InputManager } from './input/inputManager';
 import { simQuatToAttitude } from './render/coords';
 import { DroneScene } from './render/scene';
+import { CombatLayer } from './render/combatLayer';
+import {
+  EMPTY_COMBAT_HUD,
+  FLAG_CHARGING,
+  FLAG_LOCKED,
+  aimVectorFromQuat,
+  killScore,
+  parseEvents,
+  planWave,
+  type CombatHudMarker,
+  type CombatHudView,
+  type CombatResult,
+  type Difficulty,
+  type LockState,
+} from './game/combat';
 import {
   DEFAULT_KEYBINDS,
   DEFAULT_SETTINGS,
@@ -83,10 +99,27 @@ function mergeKeybinds(raw: unknown): KeyBindings {
   return next;
 }
 
+/** Weak/mobile targets (Capacitor Android, touch-first devices) default to MEDIUM graphics. */
+function platformDefaults(): AppSettings {
+  const base: AppSettings = { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
+  try {
+    const cap = (window as unknown as { Capacitor?: unknown }).Capacitor;
+    const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+    if (cap || coarse) {
+      base.graphicsPreset = 'medium';
+      base.pixelRatioCap = 1.5;
+      base.fogDistanceM = 700;
+    }
+  } catch {
+    // keep desktop defaults
+  }
+  return base;
+}
+
 function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
+    if (!raw) return platformDefaults();
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     return {
       cameraUptiltDeg: numOr(parsed.cameraUptiltDeg, DEFAULT_SETTINGS.cameraUptiltDeg, 0, 55),
@@ -115,9 +148,9 @@ function loadSettings(): AppSettings {
       keybinds: mergeKeybinds(parsed.keybinds),
       graphicsPreset: isGraphicsPreset(parsed.graphicsPreset)
         ? parsed.graphicsPreset
-        : DEFAULT_SETTINGS.graphicsPreset,
-      pixelRatioCap: numOr(parsed.pixelRatioCap, DEFAULT_SETTINGS.pixelRatioCap, 0.75, 2.5),
-      fogDistanceM: numOr(parsed.fogDistanceM, DEFAULT_SETTINGS.fogDistanceM, 300, 1600),
+        : platformDefaults().graphicsPreset,
+      pixelRatioCap: numOr(parsed.pixelRatioCap, platformDefaults().pixelRatioCap, 0.75, 2.5),
+      fogDistanceM: numOr(parsed.fogDistanceM, platformDefaults().fogDistanceM, 300, 1600),
       masterVolume: numOr(parsed.masterVolume, DEFAULT_SETTINGS.masterVolume, 0, 1),
       effectsVolume: numOr(parsed.effectsVolume, DEFAULT_SETTINGS.effectsVolume, 0, 1),
       hintTier: isHintTier(parsed.hintTier) ? parsed.hintTier : DEFAULT_SETTINGS.hintTier,
@@ -138,9 +171,18 @@ function loadSettings(): AppSettings {
           ? parsed.touchControls
           : 'auto',
       turnAssist: numOr(parsed.turnAssist, DEFAULT_SETTINGS.turnAssist, 0, 1),
+      gyroEnabled:
+        typeof parsed.gyroEnabled === 'boolean' ? parsed.gyroEnabled : DEFAULT_SETTINGS.gyroEnabled,
+      gyroSensitivity: numOr(parsed.gyroSensitivity, DEFAULT_SETTINGS.gyroSensitivity, 0.3, 3),
+      gyroDeadzone: numOr(parsed.gyroDeadzone, DEFAULT_SETTINGS.gyroDeadzone, 0, 0.3),
+      gyroInvertPitch:
+        typeof parsed.gyroInvertPitch === 'boolean'
+          ? parsed.gyroInvertPitch
+          : DEFAULT_SETTINGS.gyroInvertPitch,
+      gyroSmoothing: numOr(parsed.gyroSmoothing, DEFAULT_SETTINGS.gyroSmoothing, 0, 1),
     };
   } catch {
-    return { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
+    return platformDefaults();
   }
 }
 
@@ -189,6 +231,10 @@ function main(): void {
   let controlsGuideOpen = false;
   let creditsOpen = false;
   let freeFlightSetupOpen = false;
+  let combatSetupOpen = false;
+  let combatDifficulty: Difficulty = 1;
+  let combatResult: CombatResult | null = null;
+  let combatView: CombatHudView = EMPTY_COMBAT_HUD;
 
   let terrainJson = '';
   let obstaclesJson = '';
@@ -205,7 +251,7 @@ function main(): void {
   let worldReady = false;
   let loadedForestDensity: ForestDensity = 'standard';
   let activeGenForestDensity: ForestDensity = 'standard';
-  let pendingAfterLoad: 'title' | 'board' | 'free_flight' = 'title';
+  let pendingAfterLoad: 'title' | 'board' | 'free_flight' | 'combat' = 'title';
   let loadingStage = 'Initializing simulation engine...';
   let phase: GamePhase = 'title';
   let contractBatchIndex = 0;
@@ -215,6 +261,8 @@ function main(): void {
   let payloadLoaded = false;
   let prevImpactSpeed = 0;
   let awaitingReset = false;
+  let borderOutsideSec = 0;
+  const BORDER_FAIL_SEC = 5;
   let testCtrl: { throttle: number; roll: number; pitch: number; yaw: number } | null = null;
 
   const tracker = new FlightMetricsTracker();
@@ -224,6 +272,7 @@ function main(): void {
   audio.setMenuAmbientActive(true);
 
   const scene = new DroneScene(viewportEl);
+  const combatLayer = new CombatLayer(scene.getThreeScene());
   scene.setCameraMode(cameraMode);
   scene.setCameraSettings(
     settings.cameraUptiltDeg,
@@ -245,8 +294,335 @@ function main(): void {
   const postWorker = (msg: WorkerInMessage) => worker.postMessage(msg);
   const reactRoot = ReactDOM.createRoot(uiRootEl);
 
+  // ---- Combat mode state ----
+  let cKills = 0;
+  let cHunterKills = 0;
+  let cCourierKills = 0;
+  let cScore = 0;
+  let cWave = 0;
+  let cTimeSec = 0;
+  let cWaveActive = false;
+  let cPendingSpawn = false;
+  let cSinceSpawnSec = 0;
+  let cNextWaveSec = 0;
+  let cBannerSec = 0;
+  let cLock: number[] = [0, 0, 0];
+  let cWeapon: number[] = [0, 0, 8, 12, 0];
+  let cHitFlash = 0;
+  let cHitMarker = 0;
+  let cWarnSec = 0;
+  let cWarnEnemy = 0;
+  let cBeepSec = 0;
+  let cGunSoundSec = 0;
+  let cLastHitMs = -1e9;
+  let cLastLockState = 0;
+  const cAim: [number, number, number] = [1, 0, 0];
+  let cHaveAim = false;
+  const projV = new THREE.Vector3();
+  const projCs = new THREE.Vector3();
+
+  const resetCombatState = () => {
+    cKills = 0;
+    cHunterKills = 0;
+    cCourierKills = 0;
+    cScore = 0;
+    cWave = 0;
+    cTimeSec = 0;
+    cWaveActive = false;
+    cPendingSpawn = true;
+    cSinceSpawnSec = 0;
+    cNextWaveSec = 0;
+    cBannerSec = 0;
+    cLock = [0, 0, 0];
+    cWeapon = [0, 0, 8, 12, 0];
+    cHitFlash = 0;
+    cHitMarker = 0;
+    cWarnSec = 0;
+    cWarnEnemy = 0;
+    cBeepSec = 0;
+    cLastLockState = 0;
+    cHaveAim = false;
+    combatView = EMPTY_COMBAT_HUD;
+  };
+
+  const cleanupCombat = () => {
+    if (phase !== 'combat' && phase !== 'combat_over' && !combatView.active) return;
+    combatLayer.clear();
+    postWorker({ type: 'clear_enemies' });
+    combatView = EMPTY_COMBAT_HUD;
+    combatResult = null;
+    cPendingSpawn = false;
+    cWaveActive = false;
+  };
+
+  const fireMissileNow = () => {
+    if (phase !== 'combat' || !cHaveAim) return;
+    if (cWeapon[2] < 1 || cWeapon[4] > 0.02) return;
+    postWorker({ type: 'fire_missile', x: cAim[0], y: cAim[1], z: cAim[2] });
+    audio.playMissileLaunch();
+  };
+
+  const fireFlareNow = () => {
+    if (phase !== 'combat') return;
+    if (cWeapon[3] < 1) return;
+    postWorker({ type: 'fire_flare' });
+    audio.playFlareLaunch();
+  };
+
+  const finishCombat = (reason: string) => {
+    if (phase !== 'combat') return;
+    combatResult = {
+      difficulty: combatDifficulty,
+      kills: cKills,
+      hunterKills: cHunterKills,
+      courierKills: cCourierKills,
+      score: cScore,
+      wave: Math.max(1, cWave),
+      timeSec: cTimeSec,
+      reason,
+      seed: currentSeed,
+    };
+    phase = 'combat_over';
+    pauseOpen = false;
+    audio.update(0, false, 999);
+    syncPause();
+    renderUi();
+  };
+
+  const handleCombatEvents = (events: ReturnType<typeof parseEvents>) => {
+    const scoring = phase === 'combat';
+    for (const ev of events) {
+      switch (ev.type) {
+        case 'kill':
+          if (scoring) {
+            cKills++;
+            if (ev.enemyType === 1) cCourierKills++;
+            else cHunterKills++;
+            cScore += killScore(ev.enemyType === 1 ? 1 : 0, combatDifficulty);
+          }
+          audio.playExplosion(false);
+          break;
+        case 'hit':
+          cHitMarker = 1;
+          audio.playHitMarker();
+          break;
+        case 'explosion':
+          audio.playExplosion(true);
+          break;
+        case 'lock_acquired':
+          audio.playLockTone(true);
+          break;
+        case 'missile_warning':
+          cWarnSec = Math.max(cWarnSec, 2.0);
+          if (typeof ev.enemy === 'number') cWarnEnemy = ev.enemy;
+          break;
+        case 'player_hit':
+          cHitFlash = 1;
+          cLastHitMs = performance.now();
+          audio.playPlayerHit();
+          break;
+      }
+    }
+  };
+
+  /** Project a sim-space point through the active camera into viewport fractions. */
+  const projectToScreen = (
+    cam: THREE.Camera,
+    x: number,
+    y: number,
+    z: number,
+  ): { x: number; y: number; onScreen: boolean; angleDeg: number } => {
+    projV.set(x, z, -y);
+    projCs.copy(projV).applyMatrix4(cam.matrixWorldInverse);
+    const behind = projCs.z > 0;
+    projV.project(cam);
+    const onScreen = !behind && Math.abs(projV.x) < 0.94 && Math.abs(projV.y) < 0.9;
+    const planar = Math.hypot(projCs.x, projCs.y);
+    const angleDeg = planar < 1e-3 ? 180 : (Math.atan2(projCs.x, projCs.y) * 180) / Math.PI;
+    return { x: (projV.x + 1) / 2, y: (1 - projV.y) / 2, onScreen, angleDeg };
+  };
+
+  const spawnWaveNow = (px: number, py: number, pz: number) => {
+    cWave++;
+    cWaveActive = true;
+    cSinceSpawnSec = 0;
+    cBannerSec = 2.2;
+    const half = worldMeta ? 0.46 * worldMeta.sizeM : 400;
+    postWorker({
+      type: 'spawn_enemies',
+      json: planWave(cWave, combatDifficulty, px, py, pz, half),
+    });
+  };
+
+  /** Per-frame combat update (wave flow, firing, HUD view). Runs only while in a combat phase. */
+  const updateCombat = (dt: number, paused: boolean, st: Float64Array | null) => {
+    const inCombat = phase === 'combat' || phase === 'combat_over';
+    if (!inCombat) return;
+    const running = phase === 'combat' && !paused && !awaitingReset && st !== null;
+
+    cHitFlash = Math.max(0, cHitFlash - dt * 2.2);
+    cHitMarker = Math.max(0, cHitMarker - dt * 6);
+
+    if (st) {
+      aimVectorFromQuat(
+        st[STATE_IDX.QW],
+        st[STATE_IDX.QX],
+        st[STATE_IDX.QY],
+        st[STATE_IDX.QZ],
+        settings.cameraUptiltDeg,
+        cAim,
+      );
+      cHaveAim = true;
+    }
+
+    if (running && st) {
+      cTimeSec += dt;
+      postWorker({ type: 'aim', x: cAim[0], y: cAim[1], z: cAim[2] });
+
+      // Gun
+      cGunSoundSec -= dt;
+      if (input.getFireHeld()) {
+        postWorker({ type: 'fire_gun', x: cAim[0], y: cAim[1], z: cAim[2] });
+        if (cGunSoundSec <= 0 && cWeapon[1] < 0.5) {
+          cGunSoundSec = 0.07;
+          audio.playGunShot();
+        }
+      }
+
+      // Wave flow
+      if (cPendingSpawn) {
+        cPendingSpawn = false;
+        spawnWaveNow(st[STATE_IDX.X], st[STATE_IDX.Y], st[STATE_IDX.Z]);
+      } else if (cWaveActive) {
+        cSinceSpawnSec += dt;
+        if (cSinceSpawnSec > 1.5 && combatLayer.getEnemies().length === 0) {
+          cWaveActive = false;
+          cNextWaveSec = 3.5;
+          cScore += Math.round(
+            100 * cWave * (combatDifficulty === 2 ? 2 : combatDifficulty === 1 ? 1.5 : 1),
+          );
+        }
+      } else if (cNextWaveSec > 0) {
+        cNextWaveSec -= dt;
+        if (cNextWaveSec <= 0) {
+          cNextWaveSec = 0;
+          spawnWaveNow(st[STATE_IDX.X], st[STATE_IDX.Y], st[STATE_IDX.Z]);
+        }
+      }
+      if (cBannerSec > 0) cBannerSec = Math.max(0, cBannerSec - dt);
+
+      // Lock tone while acquiring
+      const lockState = Math.round(cLock[0]);
+      if (lockState === 1 && cLastLockState !== 1) audio.playLockTone(false);
+      cLastLockState = lockState;
+
+      // Death conditions
+      if (telemetry.crashed) {
+        finishCombat(
+          performance.now() - cLastHitMs < 4000
+            ? 'Shot down by enemy fire'
+            : 'Crashed into terrain or obstacle',
+        );
+      } else if (telemetry.batteryPct <= 0.05 || telemetry.batteryWh <= 0.01) {
+        finishCombat('Battery depleted');
+      }
+    }
+
+    // ---- HUD view ----
+    const cam = scene.getActiveCamera();
+    const view: CombatHudView = {
+      active: true,
+      difficulty: combatDifficulty,
+      wave: cWave,
+      kills: cKills,
+      score: cScore,
+      enemiesAlive: combatLayer.getEnemies().length,
+      waveBannerSec: cBannerSec,
+      heat: cWeapon[0],
+      overheated: cWeapon[1] > 0.5,
+      missiles: Math.round(cWeapon[2]),
+      flares: Math.round(cWeapon[3]),
+      missileCdSec: cWeapon[4],
+      lockState: Math.round(cLock[0]) as LockState,
+      lockProgress: cLock[2],
+      lockTargetId: cLock[1],
+      crosshair: { x: 0.5, y: 0.5, onScreen: true },
+      markers: [],
+      incoming: { active: false, onScreen: false, x: 0.5, y: 0.5, angleDeg: 0, distM: 0 },
+      hitFlash: cHitFlash,
+      hitMarker: cHitMarker,
+    };
+
+    if (st) {
+      const px = st[STATE_IDX.X];
+      const py = st[STATE_IDX.Y];
+      const pz = st[STATE_IDX.Z];
+      const ch = projectToScreen(cam, px + cAim[0] * 300, py + cAim[1] * 300, pz + cAim[2] * 300);
+      view.crosshair = { x: ch.x, y: ch.y, onScreen: ch.onScreen };
+
+      const markers: CombatHudMarker[] = [];
+      for (const e of combatLayer.getEnemies()) {
+        const p = projectToScreen(cam, e.x, e.y, e.z);
+        markers.push({
+          id: e.id,
+          type: e.type,
+          x: p.x,
+          y: p.y,
+          onScreen: p.onScreen,
+          angleDeg: p.angleDeg,
+          distM: Math.hypot(e.x - px, e.y - py, e.z - pz),
+          hp: e.hp,
+          charging: (e.flags & FLAG_CHARGING) !== 0,
+          locked: (e.flags & FLAG_LOCKED) !== 0,
+        });
+      }
+      view.markers = markers;
+
+      // Incoming missile warning: nearest enemy missile targeting the player, or a charging launcher.
+      let target: { x: number; y: number; z: number } | null = null;
+      let best = Infinity;
+      for (const m of combatLayer.getIncomingMissiles()) {
+        const d = Math.hypot(m.x - px, m.y - py, m.z - pz);
+        if (d < best) {
+          best = d;
+          target = m;
+        }
+      }
+      if (!target && cWarnSec > 0) {
+        const en = combatLayer.getEnemyById(cWarnEnemy);
+        if (en) {
+          target = en;
+          best = Math.hypot(en.x - px, en.y - py, en.z - pz);
+        }
+      }
+      if (target && phase === 'combat') {
+        const p = projectToScreen(cam, target.x, target.y, target.z);
+        view.incoming = {
+          active: true,
+          onScreen: p.onScreen,
+          x: p.x,
+          y: p.y,
+          angleDeg: p.angleDeg,
+          distM: best,
+        };
+        if (!paused) {
+          cBeepSec -= dt;
+          if (cBeepSec <= 0) {
+            cBeepSec = Math.max(0.14, Math.min(0.55, best / 500));
+            audio.playMissileWarning();
+          }
+        }
+      }
+    }
+    if (cWarnSec > 0 && running) cWarnSec = Math.max(0, cWarnSec - dt);
+    combatView = view;
+  };
+
   const isInFlightPhase = (): boolean =>
-    phase === 'fly_pickup' || phase === 'fly_delivery' || phase === 'free_flight';
+    phase === 'fly_pickup' ||
+    phase === 'fly_delivery' ||
+    phase === 'free_flight' ||
+    phase === 'combat';
 
   const shouldPauseSim = (): boolean =>
     settingsOpen ||
@@ -254,17 +630,20 @@ function main(): void {
     controlsGuideOpen ||
     creditsOpen ||
     freeFlightSetupOpen ||
+    combatSetupOpen ||
     phase === 'loading' ||
     phase === 'title' ||
     phase === 'board' ||
     phase === 'briefing' ||
     phase === 'delivered' ||
-    phase === 'failed';
+    phase === 'failed' ||
+    phase === 'combat_over';
 
   const syncPause = () => {
     const paused = shouldPauseSim();
     postWorker({ type: 'pause', paused });
     input.setFlightActive(!paused);
+    input.setCombatActive(phase === 'combat');
     const ambientOn =
       phase === 'title' ||
       phase === 'board' ||
@@ -273,7 +652,8 @@ function main(): void {
       settingsOpen ||
       controlsGuideOpen ||
       creditsOpen ||
-      freeFlightSetupOpen;
+      freeFlightSetupOpen ||
+      combatSetupOpen;
     audio.setMenuAmbientActive(ambientOn);
   };
 
@@ -288,7 +668,7 @@ function main(): void {
     if (!obj || !selectedContract) {
       return {
         phase,
-        objectiveText: phase === 'free_flight' ? 'FREE FLIGHT' : '',
+        objectiveText: phase === 'free_flight' ? 'FREE FLIGHT' : phase === 'combat' ? 'COMBAT' : '',
         landmarkHint: '',
         distanceToPadM: null,
         remainingSec: null,
@@ -338,6 +718,13 @@ function main(): void {
       gamepadExpo: next.gamepadExpo,
       keybinds: next.keybinds,
     });
+    input.setGyroConfig({
+      enabled: next.gyroEnabled,
+      sensitivity: next.gyroSensitivity,
+      deadzone: next.gyroDeadzone,
+      invertPitch: next.gyroInvertPitch,
+      smoothing: next.gyroSmoothing,
+    });
     audio.setMuted(next.audioMuted);
     audio.setVolumes(next.masterVolume, next.effectsVolume);
     postWorker({ type: 'mode', mode: next.mode });
@@ -370,7 +757,42 @@ function main(): void {
     renderUi();
   };
 
+  const enterCombatNow = (difficulty: Difficulty) => {
+    if (backend !== 'wasm') return;
+    audio.unlock();
+    audio.reset();
+    combatDifficulty = difficulty;
+    combatSetupOpen = false;
+    freeFlightSetupOpen = false;
+    selectedContract = null;
+    payloadLoaded = false;
+    pauseOpen = false;
+    combatResult = null;
+    combatLayer.clear();
+    resetCombatState();
+    fogResetKey++;
+    phase = 'combat';
+    awaitingReset = true;
+    scene.setTitleCinematic(false);
+    scene.setTimeOfDay(settings.freeFlightTimeOfDay);
+    scene.clearState();
+    postWorker({ type: 'reset', seed: currentSeed });
+    postWorker({ type: 'clear_enemies' });
+    postWorker({ type: 'mode', mode: settings.mode });
+    postWorker({
+      type: 'rates',
+      rcRate: settings.rcRate,
+      superRate: settings.superRate,
+      expo: settings.expo,
+    });
+    postWorker({ type: 'set_payload', massKg: 0 });
+    syncMissionTargetVisuals();
+    syncPause();
+    renderUi();
+  };
+
   const enterFreeFlightNow = (timeOfDay: TimeOfDay) => {
+    cleanupCombat();
     audio.unlock();
     selectedContract = null;
     payloadLoaded = false;
@@ -398,6 +820,7 @@ function main(): void {
 
   const startContractFlight = () => {
     if (!selectedContract) return;
+    cleanupCombat();
     audio.unlock();
     audio.reset();
     tracker.reset(55);
@@ -427,6 +850,10 @@ function main(): void {
   };
 
   const resetFlight = () => {
+    if (phase === 'combat') {
+      enterCombatNow(combatDifficulty);
+      return;
+    }
     if ((phase === 'fly_pickup' || phase === 'fly_delivery') && selectedContract) {
       startContractFlight();
       return;
@@ -449,10 +876,11 @@ function main(): void {
 
   const startWorldGeneration = (
     seed: number,
-    targetAfterLoad: 'title' | 'board' | 'free_flight',
+    targetAfterLoad: 'title' | 'board' | 'free_flight' | 'combat',
     forestDensity: ForestDensity = 'standard',
     keepTitleVisible = false,
   ) => {
+    cleanupCombat();
     currentSeed = seed;
     pendingAfterLoad = targetAfterLoad;
     activeGenForestDensity = forestDensity;
@@ -476,12 +904,14 @@ function main(): void {
         type: 'init',
         configJson: generated.configJson,
         seed: currentSeed,
-        terrainRes: 96,
+        terrainRes: 256,
       });
     });
   };
 
   const quitToTitle = () => {
+    cleanupCombat();
+    combatSetupOpen = false;
     pauseOpen = false;
     settingsOpen = false;
     controlsGuideOpen = false;
@@ -499,6 +929,8 @@ function main(): void {
   };
 
   const openContractBoard = () => {
+    cleanupCombat();
+    combatSetupOpen = false;
     pauseOpen = false;
     settingsOpen = false;
     controlsGuideOpen = false;
@@ -529,6 +961,16 @@ function main(): void {
         cameraMode,
         backend,
         inputSource: input.getActiveSource(),
+        gyroStatus: input.getGyroStatus(),
+        borderWarning: {
+          outside: borderOutsideSec > 0,
+          countdownSec:
+            (phase === 'fly_pickup' || phase === 'fly_delivery') && borderOutsideSec > 0
+              ? Math.max(0, BORDER_FAIL_SEC - borderOutsideSec)
+              : null,
+        },
+        onTouchVisible: (v) => input.setTouchVisible(v),
+        onGyroRecalibrate: () => input.recalibrateGyro(),
         terrainJson,
         obstaclesJson,
         worldVersion,
@@ -547,6 +989,10 @@ function main(): void {
         controlsGuideOpen,
         creditsOpen,
         freeFlightSetupOpen,
+        combatSetupOpen,
+        combatDifficulty,
+        combatView,
+        combatResult,
         onSettingsChange: (next) => {
           syncSettingsToSystems(next);
           renderUi();
@@ -578,6 +1024,24 @@ function main(): void {
           syncPause();
           renderUi();
         },
+        onCombatSetupToggle: (open) => {
+          combatSetupOpen = open;
+          syncPause();
+          renderUi();
+        },
+        onLaunchCombat: (difficulty) => {
+          combatDifficulty = difficulty;
+          combatSetupOpen = false;
+          if (!worldReady) {
+            startWorldGeneration(currentSeed, 'combat', 'standard', false);
+          } else {
+            enterCombatNow(difficulty);
+          }
+        },
+        onRetryCombat: () => enterCombatNow(combatDifficulty),
+        onCombatFire: (held) => input.setTouchFire(held),
+        onCombatMissile: fireMissileNow,
+        onCombatFlare: fireFlareNow,
         onCaptureKeyChange: (capturing) => {
           input.setCaptureMode(capturing);
         },
@@ -668,6 +1132,8 @@ function main(): void {
       renderUi();
     },
     onReset: resetFlight,
+    onFireMissile: fireMissileNow,
+    onFireFlare: fireFlareNow,
     onToggleSettings: () => {
       if (!isInFlightPhase()) return;
       settingsOpen = !settingsOpen;
@@ -694,6 +1160,13 @@ function main(): void {
     gamepadDeadzone: settings.gamepadDeadzone,
     gamepadExpo: settings.gamepadExpo,
     keybinds: settings.keybinds,
+  });
+  input.setGyroConfig({
+    enabled: settings.gyroEnabled,
+    sensitivity: settings.gyroSensitivity,
+    deadzone: settings.gyroDeadzone,
+    invertPitch: settings.gyroInvertPitch,
+    smoothing: settings.gyroSmoothing,
   });
   input.setFlightActive(false);
 
@@ -758,6 +1231,8 @@ function main(): void {
 
       if (pendingAfterLoad === 'free_flight') {
         enterFreeFlightNow(settings.freeFlightTimeOfDay);
+      } else if (pendingAfterLoad === 'combat') {
+        enterCombatNow(combatDifficulty);
       } else if (pendingAfterLoad === 'board') {
         phase = 'board';
         scene.setTitleCinematic(false);
@@ -785,6 +1260,17 @@ function main(): void {
       backend = msg.backend;
       if (!awaitingReset) {
         scene.pushSnapshot(msg.state);
+      }
+    } else if (msg.type === 'combat') {
+      if ((phase === 'combat' || phase === 'combat_over') && !awaitingReset) {
+        combatLayer.setEntities(msg.entities);
+        cLock = msg.lock;
+        cWeapon = msg.weapon;
+        const events = parseEvents(msg.events);
+        if (events.length > 0) {
+          combatLayer.handleEvents(events);
+          handleCombatEvents(events);
+        }
       }
     } else if (msg.type === 'error') {
       console.error('[sim.worker]', msg.message);
@@ -819,6 +1305,7 @@ function main(): void {
       });
     }
 
+    combatLayer.update(dt);
     const st = scene.render(dt);
     if (st) {
       const att = simQuatToAttitude(
@@ -856,6 +1343,17 @@ function main(): void {
         lastImpactSpeed: st[STATE_IDX.LAST_IMPACT_SPEED],
       };
 
+      // Mission-area border: time spent continuously outside +-0.46 * world size
+      const borderHalf = worldMeta ? 0.46 * worldMeta.sizeM : null;
+      const outsideBorder =
+        borderHalf !== null &&
+        (Math.abs(telemetry.x) > borderHalf || Math.abs(telemetry.y) > borderHalf);
+      if (!outsideBorder) {
+        borderOutsideSec = 0;
+      } else if (!paused && !awaitingReset) {
+        borderOutsideSec += dt;
+      }
+
       // Active contract state machine update
       if (
         !paused &&
@@ -873,6 +1371,8 @@ function main(): void {
           failedReason = 'Battery depleted before delivery';
         } else if (tracker.getElapsedSec() > selectedContract.deadlineSec) {
           failedReason = 'Contract deadline missed';
+        } else if (borderOutsideSec > BORDER_FAIL_SEC) {
+          failedReason = 'Left the mission area';
         } else if (
           worldMeta &&
           Math.hypot(telemetry.x - worldMeta.lake.x, telemetry.y - worldMeta.lake.y) <=
@@ -933,6 +1433,8 @@ function main(): void {
       } else {
         audio.update(dt, false, 999);
       }
+
+      updateCombat(dt, paused, st);
 
       if (!paused && nowMs - lastUiMs >= 16) {
         lastUiMs = nowMs;

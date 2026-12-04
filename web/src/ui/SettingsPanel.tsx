@@ -30,6 +30,8 @@ interface SettingsPanelProps {
   onChange: (next: AppSettings) => void;
   onClose: () => void;
   onResetDefaults: () => void;
+  gyroStatus?: 'off' | 'pending' | 'live' | 'unavailable' | 'denied';
+  onGyroRecalibrate?: () => void;
   onCaptureKeyChange?: (capturing: boolean) => void;
   onClickBlip?: () => void;
   onBackBlip?: () => void;
@@ -54,21 +56,21 @@ const GRAPHICS_PRESETS: Array<{
   {
     id: 'low',
     label: 'LOW',
-    desc: 'Reduced render scale & tighter fog',
+    desc: 'No post, single follow-drone shadow, simple terrain, render scale 1x',
     pixelRatioCap: 1.0,
     fogDistanceM: 450,
   },
   {
     id: 'medium',
     label: 'MEDIUM',
-    desc: 'Balanced clarity & 700 m visibility',
+    desc: 'Cascaded shadows, layered terrain, wind; no post-processing',
     pixelRatioCap: 1.5,
     fogDistanceM: 700,
   },
   {
     id: 'high',
     label: 'HIGH',
-    desc: 'Full HiDPI cap & extended horizon',
+    desc: '4-cascade shadows, bloom, SMAA, AgX grading, full terrain detail',
     pixelRatioCap: 2.0,
     fogDistanceM: 950,
   },
@@ -87,6 +89,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onChange,
   onClose,
   onResetDefaults,
+  gyroStatus = 'off',
+  onGyroRecalibrate,
   onCaptureKeyChange,
   onClickBlip,
   onBackBlip,
@@ -333,6 +337,86 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       <option value="1">High</option>
                     </select>
                   </label>
+
+                  <h4 style={{ marginTop: 16 }}>GYRO STEERING (touch)</h4>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={settings.gyroEnabled}
+                      onChange={(e) => update('gyroEnabled', e.target.checked)}
+                    />
+                    <span>Tilt device to pitch / roll (replaces right stick)</span>
+                  </label>
+                  {settings.gyroEnabled && (
+                    <>
+                      <label className="field">
+                        <div className="field-row">
+                          <span>Gyro Sensitivity</span>
+                          <span>{settings.gyroSensitivity.toFixed(2)}x</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.3}
+                          max={3}
+                          step={0.05}
+                          value={settings.gyroSensitivity}
+                          onChange={(e) => update('gyroSensitivity', Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <div className="field-row">
+                          <span>Gyro Deadzone</span>
+                          <span>{(settings.gyroDeadzone * 100).toFixed(0)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.3}
+                          step={0.01}
+                          value={settings.gyroDeadzone}
+                          onChange={(e) => update('gyroDeadzone', Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <div className="field-row">
+                          <span>Gyro Smoothing</span>
+                          <span>{settings.gyroSmoothing.toFixed(2)}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={settings.gyroSmoothing}
+                          onChange={(e) => update('gyroSmoothing', Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="checkbox-field">
+                        <input
+                          type="checkbox"
+                          checked={settings.gyroInvertPitch}
+                          onChange={(e) => update('gyroInvertPitch', e.target.checked)}
+                        />
+                        <span>Invert gyro pitch</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="hud-btn"
+                        onClick={() => onGyroRecalibrate?.()}
+                      >
+                        RECALIBRATE (hold neutral, then tap)
+                      </button>
+                      <div className="help-note">
+                        Gyro runs only while on-screen touch controls are visible. Hold the device
+                        in a comfortable pose and use Recalibrate to set neutral.
+                        {typeof window !== 'undefined' && !('DeviceOrientationEvent' in window)
+                          ? ' No motion sensor detected.'
+                          : ''}
+                        {gyroStatus === 'unavailable' ? ' Motion sensor unavailable.' : ''}
+                        {gyroStatus === 'denied' ? ' Motion permission denied.' : ''}
+                      </div>
+                    </>
+                  )}
 
                   <div className="help-note" style={{ marginTop: 12 }}>
                     Mode 2 Sticks: Left = Throttle / Yaw, Right = Pitch / Roll. D-pad + A/B

@@ -21,3 +21,17 @@ Web side: physics runs in a Web Worker with a fixed-step accumulator; the main t
 - `terrain_grid_json(n)`: `heights[j*n+i]` at x=-size/2+i*size/(n-1), y=-size/2+j*size/(n-1). `obstacles_json()` = array of sim-core obstacles plus `base_z`.
 - `reset(seed)` restores the original config (payload/upgrades/rates cleared) and clears the recording.
 - Recording adds `seed` and `events:[{step,kind:"rates"|"payload"|"upgrades",value}]` (non-input changes must be replayed too); `config` is the base config. Inputs rows are `[step,throttle,roll,pitch,yaw,mode]`, applied before physics step `step`. `GameSim.replay` returns a sim that injects the recorded changes itself as you call `step(n)` (any chunking gives identical states). Extra: `dt()` exposed.
+
+## Combat (crates/game-core/src/combat.rs) and border
+All combat state is deterministic (own splitmix64 RNG seeded from `seed`); spawns/fire/aim are recorded as events (`spawn`,`clear`,`aim`,`gun`,`missile`,`flare`) and replayed. `STATE_LEN` stays 28.
+- `spawn_enemies(json) -> Float64Array(ids)`: `[{type:"hunter"|"courier",x,y,z,difficulty 0..2}]` (z absolute, lifted above terrain/obstacles). `clear_enemies()`.
+- `set_aim(x,y,z)` (camera axis incl. uptilt; seeker uses it; recorded only if it changed >~0.6 deg), `fire_gun(x,y,z)` (rate-limited 20/s, heat), `fire_missile(x,y,z) -> bool` (uses lock if locked, else seeks in flight; 8 missiles, 1.5 s cd), `fire_flare() -> bool` (12 flares, diverts enemy missiles >25 m away, 80%).
+- `lock_status() -> [state 0 none|1 acquiring|2 locked, target_id, progress 0..1]` (15 deg cone, 700 m, LOS, 1.5 s continuous). `weapon_status() -> [heat 0..1, overheated, missiles_left, flares_left, missile_cooldown_s]`.
+- `outside_border() -> bool`: |x| or |y| > 0.46*size_m. Soft spring/damping pushes back; hard clamp at 0.5*size_m.
+- `entities() -> Float64Array`, stride 12 per entity: `[kind, id, x,y,z, vx,vy,vz, a,b,c,d]`.
+  - kind 0 enemy: a=hp, b=state (0 patrol,1 detect,2 attack/flee,3 search,4 evade), c=type (0 hunter,1 courier), d=flags bitmask (1 charging/telegraph, 2 holds attack token, 4 is player's lock target).
+  - kind 1 bullet: a=owner (0 player,1 enemy), b=life left s.
+  - kind 2 missile: a=owner, b=target kind (0 none,1 enemy,2 player,3 flare), c=age s, d=1 while motor burning.
+  - kind 3 flare: a=life left s.
+- `drain_events_json() -> string` JSON array (clears queue), each with `t` and `step`: `hit {id,dmg,hp,src:"gun"|"missile",x,y,z}`, `kill {id,type,by,x,y,z}`, `lock_acquired {id}`, `lock_lost {id}`, `missile_warning {id (missile id, 0 while charging),enemy,launched?}`, `player_hit {dmg,src}`, `impact {x,y,z,k:0 world|1 enemy|2 player}`, `explosion {x,y,z,owner}`, `enemy_charge {id}`, `enemy_fire {id}`. Not part of recordings.
+- Enemy gun/missile damage goes into the normal `damage_pct`; crashed at >=100.

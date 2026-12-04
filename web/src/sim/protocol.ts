@@ -88,7 +88,10 @@ export type KeyAction =
   | 'modeAcro'
   | 'cycleCamera'
   | 'resetFlight'
-  | 'pause';
+  | 'pause'
+  | 'fireGun'
+  | 'fireMissile'
+  | 'fireFlare';
 
 export type KeyBindings = Record<KeyAction, string>;
 
@@ -107,6 +110,9 @@ export const DEFAULT_KEYBINDS: KeyBindings = {
   cycleCamera: 'KeyC',
   resetFlight: 'KeyR',
   pause: 'Escape',
+  fireGun: 'KeyF',
+  fireMissile: 'KeyG',
+  fireFlare: 'KeyV',
 };
 
 export const KEY_ACTION_ORDER: KeyAction[] = [
@@ -124,6 +130,9 @@ export const KEY_ACTION_ORDER: KeyAction[] = [
   'cycleCamera',
   'resetFlight',
   'pause',
+  'fireGun',
+  'fireMissile',
+  'fireFlare',
 ];
 
 export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
@@ -141,6 +150,9 @@ export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
   cycleCamera: 'Cycle Camera',
   resetFlight: 'Reset Drone',
   pause: 'Pause Menu',
+  fireGun: 'Combat: Fire Gun',
+  fireMissile: 'Combat: Missile',
+  fireFlare: 'Combat: Flare',
 };
 
 export function formatKeyCode(code: string): string {
@@ -193,6 +205,12 @@ export interface AppSettings {
   touchControls: TouchControlsSetting;
   /** 0..1: share of roll mixed into yaw in Angle/GPS modes so banking turns the nose. */
   turnAssist: number;
+  /** Tilt-to-steer (touch devices): replaces the right stick when enabled. */
+  gyroEnabled: boolean;
+  gyroSensitivity: number; // 0.3..3
+  gyroDeadzone: number; // 0..0.3 of full deflection
+  gyroInvertPitch: boolean;
+  gyroSmoothing: number; // 0..1
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -221,6 +239,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   freeFlightTimeOfDay: 'midday',
   touchControls: 'auto',
   turnAssist: 0.7,
+  gyroEnabled: false,
+  gyroSensitivity: 1,
+  gyroDeadzone: 0.05,
+  gyroInvertPitch: false,
+  gyroSmoothing: 0.3,
 };
 
 /**
@@ -248,7 +271,13 @@ export type WorkerInMessage =
   | { type: 'reset'; seed?: number }
   | { type: 'pause'; paused: boolean }
   | { type: 'set_payload'; massKg: number }
-  | { type: 'apply_upgrades'; json: string };
+  | { type: 'apply_upgrades'; json: string }
+  | { type: 'spawn_enemies'; json: string }
+  | { type: 'clear_enemies' }
+  | { type: 'aim'; x: number; y: number; z: number }
+  | { type: 'fire_gun'; x: number; y: number; z: number }
+  | { type: 'fire_missile'; x: number; y: number; z: number }
+  | { type: 'fire_flare' };
 
 export type WorkerOutMessage =
   | {
@@ -274,6 +303,15 @@ export type WorkerOutMessage =
       type: 'state';
       state: Float64Array;
       backend: SimBackend;
+    }
+  | {
+      /** Posted right after each 'state' while combat is active (wasm backend only). */
+      type: 'combat';
+      entities: Float64Array;
+      events: string;
+      lock: number[]; // [0 none|1 acquiring|2 locked, target_id, progress]
+      weapon: number[]; // [heat, overheated, missiles_left, flares_left, missile_cd]
+      outside: boolean;
     }
   | {
       type: 'error';

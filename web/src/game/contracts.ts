@@ -19,7 +19,9 @@ export type GamePhase =
   | 'fly_delivery'
   | 'delivered'
   | 'failed'
-  | 'free_flight';
+  | 'free_flight'
+  | 'combat'
+  | 'combat_over';
 
 export interface SearchCircle {
   x: number;

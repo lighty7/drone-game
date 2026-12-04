@@ -1,5 +1,8 @@
 import React from 'react';
 import { HudOverlay, type MissionHudView, type TelemetryView } from '../hud/HudOverlay';
+import { CombatHud } from '../hud/CombatHud';
+import type { CombatHudView, CombatResult, Difficulty } from '../game/combat';
+import { CombatResultScreen, CombatSetupModal } from './CombatModals';
 import type {
   AppSettings,
   CameraMode,
@@ -31,6 +34,10 @@ export interface AppProps {
   cameraMode: CameraMode;
   backend: SimBackend;
   inputSource: 'keyboard' | 'gamepad' | 'touch';
+  gyroStatus: 'off' | 'pending' | 'live' | 'unavailable' | 'denied';
+  borderWarning: { outside: boolean; countdownSec: number | null };
+  onTouchVisible: (visible: boolean) => void;
+  onGyroRecalibrate: () => void;
   terrainJson: string;
   obstaclesJson: string;
   worldVersion: number;
@@ -49,12 +56,22 @@ export interface AppProps {
   controlsGuideOpen: boolean;
   creditsOpen: boolean;
   freeFlightSetupOpen: boolean;
+  combatSetupOpen: boolean;
+  combatDifficulty: Difficulty;
+  combatView: CombatHudView;
+  combatResult: CombatResult | null;
   onSettingsChange: (next: AppSettings) => void;
   onSettingsToggle: (open: boolean, tab?: SettingsTab) => void;
   onPauseToggle: (open: boolean) => void;
   onControlsGuideToggle: (open: boolean) => void;
   onCreditsToggle: (open: boolean) => void;
   onFreeFlightSetupToggle: (open: boolean) => void;
+  onCombatSetupToggle: (open: boolean) => void;
+  onLaunchCombat: (difficulty: Difficulty) => void;
+  onRetryCombat: () => void;
+  onCombatFire: (held: boolean) => void;
+  onCombatMissile: () => void;
+  onCombatFlare: () => void;
   onCaptureKeyChange: (capturing: boolean) => void;
   onResetDefaults: () => void;
   onResetFlight: () => void;
@@ -93,6 +110,10 @@ export const App: React.FC<AppProps> = ({
   cameraMode,
   backend,
   inputSource,
+  gyroStatus,
+  borderWarning,
+  onTouchVisible,
+  onGyroRecalibrate,
   terrainJson,
   obstaclesJson,
   worldVersion,
@@ -111,12 +132,22 @@ export const App: React.FC<AppProps> = ({
   controlsGuideOpen,
   creditsOpen,
   freeFlightSetupOpen,
+  combatSetupOpen,
+  combatDifficulty,
+  combatView,
+  combatResult,
   onSettingsChange,
   onSettingsToggle,
   onPauseToggle,
   onControlsGuideToggle,
   onCreditsToggle,
   onFreeFlightSetupToggle,
+  onCombatSetupToggle,
+  onLaunchCombat,
+  onRetryCombat,
+  onCombatFire,
+  onCombatMissile,
+  onCombatFlare,
   onCaptureKeyChange,
   onResetDefaults,
   onResetFlight,
@@ -143,7 +174,7 @@ export const App: React.FC<AppProps> = ({
   onUnlockAudio,
 }) => {
   const anySubModalOpen =
-    settingsOpen || controlsGuideOpen || creditsOpen || freeFlightSetupOpen;
+    settingsOpen || controlsGuideOpen || creditsOpen || freeFlightSetupOpen || combatSetupOpen;
 
   const showTitle = mission.phase === 'title' && !anySubModalOpen;
   const showBoard = mission.phase === 'board' && !anySubModalOpen;
@@ -155,11 +186,14 @@ export const App: React.FC<AppProps> = ({
     !anySubModalOpen &&
     (mission.phase === 'fly_pickup' ||
       mission.phase === 'fly_delivery' ||
-      mission.phase === 'free_flight');
+      mission.phase === 'free_flight' ||
+      mission.phase === 'combat');
   const inFlightPhase =
     mission.phase === 'fly_pickup' ||
     mission.phase === 'fly_delivery' ||
-    mission.phase === 'free_flight';
+    mission.phase === 'free_flight' ||
+    mission.phase === 'combat';
+  const showCombatResult = mission.phase === 'combat_over' && !anySubModalOpen;
   const showTouch = inFlightPhase && !pauseOpen && !anySubModalOpen;
   const showHud = mission.phase !== 'loading' && mission.phase !== 'title';
 
@@ -173,6 +207,7 @@ export const App: React.FC<AppProps> = ({
           cameraMode={cameraMode}
           backend={backend}
           inputSource={inputSource}
+          borderWarning={borderWarning}
           hintTier={settings.hintTier}
           audioMuted={settings.audioMuted}
           minimapRotating={settings.minimapRotating}
@@ -200,11 +235,23 @@ export const App: React.FC<AppProps> = ({
         />
       )}
 
+      {(mission.phase === 'combat' || mission.phase === 'combat_over') && (
+        <CombatHud view={combatView} damagePct={telemetry.damagePct} />
+      )}
+
       <TouchControls
+        combat={mission.phase === 'combat'}
+        onFire={onCombatFire}
+        onMissile={onCombatMissile}
+        onFlare={onCombatFlare}
         active={showTouch}
         setting={settings.touchControls}
         mode={settings.mode}
         cameraMode={cameraMode}
+        gyroEnabled={settings.gyroEnabled}
+        gyroStatus={gyroStatus}
+        onVisibleChange={onTouchVisible}
+        onGyroRecalibrate={onGyroRecalibrate}
         onAxes={onTouchAxes}
         onPause={() => onPauseToggle(true)}
         onCameraCycle={onCameraCycle}
@@ -222,6 +269,7 @@ export const App: React.FC<AppProps> = ({
         audioMuted={settings.audioMuted}
         onPlay={onPlayFromTitle}
         onFreeFlight={() => onFreeFlightSetupToggle(true)}
+        onCombat={() => onCombatSetupToggle(true)}
         onSettings={() => onSettingsToggle(true, 'controls')}
         onControls={() => onControlsGuideToggle(true)}
         onCredits={() => onCreditsToggle(true)}
@@ -303,7 +351,9 @@ export const App: React.FC<AppProps> = ({
 
       <PauseMenu
         open={showPause}
-        isContract={selectedContract !== null && mission.phase !== 'free_flight'}
+        isContract={
+          selectedContract !== null && mission.phase !== 'free_flight' && mission.phase !== 'combat'
+        }
         contractTitle={selectedContract?.title ?? null}
         onResume={() => onPauseToggle(false)}
         onRestart={() => {
@@ -317,6 +367,28 @@ export const App: React.FC<AppProps> = ({
         onClickBlip={onClickBlip}
         onBackBlip={onBackBlip}
         onUnlockAudio={onUnlockAudio}
+      />
+
+      <CombatSetupModal
+        open={combatSetupOpen}
+        difficulty={combatDifficulty}
+        onLaunch={onLaunchCombat}
+        onBack={() => onCombatSetupToggle(false)}
+        onClickBlip={onClickBlip}
+        onBackBlip={onBackBlip}
+      />
+
+      <CombatResultScreen
+        open={showCombatResult}
+        result={combatResult}
+        onRetry={() => {
+          onClickBlip();
+          onRetryCombat();
+        }}
+        onQuit={() => {
+          onBackBlip();
+          onQuitToTitle();
+        }}
       />
 
       <FreeFlightModal
@@ -356,6 +428,8 @@ export const App: React.FC<AppProps> = ({
         onChange={onSettingsChange}
         onClose={() => onSettingsToggle(false)}
         onResetDefaults={onResetDefaults}
+        gyroStatus={gyroStatus}
+        onGyroRecalibrate={onGyroRecalibrate}
         onCaptureKeyChange={onCaptureKeyChange}
         onClickBlip={onClickBlip}
         onBackBlip={onBackBlip}

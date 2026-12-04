@@ -1,5 +1,6 @@
 //! Stateful, deterministic drone game simulation built on `sim-core` physics.
 
+pub mod combat;
 pub mod control;
 #[cfg(test)]
 mod tests;
@@ -66,6 +67,16 @@ pub struct GameSim {
     events: Vec<RecEvent>,
     pending_inputs: VecDeque<InputRow>,
     pending_events: VecDeque<RecEvent>,
+    combat: combat::Combat,
+}
+
+fn vec3(v: &Value) -> DVec3 {
+    let a: Vec<f64> = serde_json::from_value(v.clone()).unwrap_or_default();
+    if a.len() == 3 {
+        DVec3::new(a[0], a[1], a[2])
+    } else {
+        DVec3::X
+    }
 }
 
 impl GameSim {
@@ -125,6 +136,7 @@ impl GameSim {
             events: Vec::new(),
             pending_inputs: VecDeque::new(),
             pending_events: VecDeque::new(),
+            combat: combat::Combat::new(seed),
         })
     }
 
@@ -268,6 +280,25 @@ impl GameSim {
                 "upgrades" => {
                     let _ = self.apply_upgrades(&e.value.to_string());
                 }
+                "spawn" => {
+                    let _ = self.spawn_enemies(&e.value.to_string());
+                }
+                "clear" => self.clear_enemies(),
+                "aim" => {
+                    let a = vec3(&e.value);
+                    self.set_aim(a.x, a.y, a.z);
+                }
+                "gun" => {
+                    let a = vec3(&e.value);
+                    self.fire_gun(a.x, a.y, a.z);
+                }
+                "missile" => {
+                    let a = vec3(&e.value);
+                    self.fire_missile(a.x, a.y, a.z);
+                }
+                "flare" => {
+                    self.fire_flare();
+                }
                 _ => {}
             }
         }
@@ -340,6 +371,140 @@ impl GameSim {
             }
         }
         self.grounded = grounded;
+        self.apply_border();
+        let pl = self.pl();
+        let env = combat::Env { obs: &self.obstacles, terr: &self.terrain, size: self.cfg.world.size_m };
+        self.combat.step(&env, &pl, dt, self.step_count);
+        let d = self.combat.take_player_damage();
+        if d > 0.0 {
+            self.damage = (self.damage + d).min(100.0);
+            if self.damage >= 100.0 {
+                self.crashed = true;
+            }
+        }
+    }
+
+    fn border_limit(&self) -> f64 {
+        0.46 * self.cfg.world.size_m
+    }
+
+    /// True while the drone is beyond the soft border (0.46 * size_m on either axis).
+    pub fn outside_border(&self) -> bool {
+        let b = self.border_limit();
+        self.state.pos.x.abs() > b || self.state.pos.y.abs() > b
+    }
+
+    /// Gentle spring + damping back toward the play area, hard clamp at 0.5 * size_m.
+    fn apply_border(&mut self) {
+        let b = self.border_limit();
+        let hard = 0.5 * self.cfg.world.size_m;
+        let dt = self.cfg.sim.dt;
+        for axis in 0..2 {
+            let p = if axis == 0 { self.state.pos.x } else { self.state.pos.y };
+            let e = p.abs() - b;
+            if e <= 0.0 {
+                continue;
+            }
+            let s = p.signum();
+            let v = if axis == 0 { &mut self.state.vel.x } else { &mut self.state.vel.y };
+            *v -= s * (0.6 * e).min(12.0) * dt;
+            if *v * s > 0.0 {
+                *v *= 1.0 - (1.5 * dt).min(1.0);
+            }
+            if p.abs() > hard {
+                if *v * s > 0.0 {
+                    *v = 0.0;
+                }
+                if axis == 0 {
+                    self.state.pos.x = s * hard;
+                } else {
+                    self.state.pos.y = s * hard;
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- combat API
+
+    fn pl(&self) -> combat::Pl {
+        combat::Pl { pos: self.state.pos, vel: self.state.vel, alive: !self.crashed }
+    }
+
+    /// `[{type:"hunter"|"courier",x,y,z,difficulty}]`; returns the new enemy ids.
+    pub fn spawn_enemies(&mut self, json_str: &str) -> Result<Vec<f64>, String> {
+        let v: Value = serde_json::from_str(json_str).map_err(|e| format!("invalid enemies json: {e}"))?;
+        let env = combat::Env { obs: &self.obstacles, terr: &self.terrain, size: self.cfg.world.size_m };
+        let ids = self.combat.spawn(&env, &v)?;
+        self.push_event("spawn", v);
+        Ok(ids)
+    }
+
+    pub fn clear_enemies(&mut self) {
+        self.combat.clear();
+        self.push_event("clear", Value::Null);
+    }
+
+    /// Camera/aim axis used by the seeker (recorded only when it changed noticeably).
+    pub fn set_aim(&mut self, x: f64, y: f64, z: f64) {
+        let a = DVec3::new(x, y, z);
+        if !a.is_finite() || a.length() < 1e-9 {
+            return;
+        }
+        if a.normalize().dot(self.combat.aim) < 0.99995 {
+            self.combat.set_aim(a);
+            self.push_event("aim", json!([x, y, z]));
+        }
+    }
+
+    pub fn fire_gun(&mut self, x: f64, y: f64, z: f64) {
+        let a = DVec3::new(x, y, z);
+        if self.crashed || !a.is_finite() || a.length() < 1e-9 || !self.combat.can_gun() {
+            return;
+        }
+        self.push_event("gun", json!([x, y, z]));
+        let pl = self.pl();
+        self.combat.fire_gun(&pl, a);
+    }
+
+    pub fn fire_missile(&mut self, x: f64, y: f64, z: f64) -> bool {
+        let a = DVec3::new(x, y, z);
+        if self.crashed || !a.is_finite() || a.length() < 1e-9 || !self.combat.can_missile() {
+            return false;
+        }
+        self.push_event("missile", json!([x, y, z]));
+        let pl = self.pl();
+        self.combat.fire_missile(&pl, a);
+        true
+    }
+
+    pub fn fire_flare(&mut self) -> bool {
+        if self.crashed || !self.combat.can_flare() {
+            return false;
+        }
+        self.push_event("flare", Value::Null);
+        let pl = self.pl();
+        self.combat.fire_flare(&pl);
+        true
+    }
+
+    /// Flat entity list, stride 12, see CONTRACT.md.
+    pub fn entities(&self) -> Vec<f64> {
+        self.combat.entities()
+    }
+
+    pub fn drain_events_json(&mut self) -> String {
+        Value::Array(self.combat.drain_events()).to_string()
+    }
+
+    /// `[state(0 none,1 acquiring,2 locked), target_id, progress 0..1]`.
+    pub fn lock_status(&self) -> Vec<f64> {
+        self.combat.lock_status().to_vec()
+    }
+
+    /// `[gun_heat 0..1, overheated, missiles_left, flares_left, missile_cooldown_s]`.
+    pub fn weapon_status(&self) -> Vec<f64> {
+        let c = &self.combat;
+        vec![c.heat, f64::from(c.overheated), c.missiles_left as f64, c.flares_left as f64, c.missile_cd]
     }
 
     /// Side contact: undo the horizontal move and stop horizontal motion (vertical is kept so the

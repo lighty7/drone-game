@@ -19,11 +19,19 @@ interface TouchControlsProps {
   setting: TouchControlsSetting;
   mode: FlightMode;
   cameraMode: CameraMode;
+  gyroEnabled: boolean;
+  gyroStatus: 'off' | 'pending' | 'live' | 'unavailable' | 'denied';
+  onVisibleChange: (visible: boolean) => void;
+  onGyroRecalibrate: () => void;
   onAxes: (axes: TouchAxes | null) => void;
   onPause: () => void;
   onCameraCycle: () => void;
   onModeCycle: () => void;
   onReset: () => void;
+  combat?: boolean;
+  onFire?: (held: boolean) => void;
+  onMissile?: () => void;
+  onFlare?: () => void;
 }
 
 function useCoarsePointer(): boolean {
@@ -122,11 +130,19 @@ export const TouchControls: React.FC<TouchControlsProps> = ({
   setting,
   mode,
   cameraMode,
+  gyroEnabled,
+  gyroStatus,
+  onVisibleChange,
+  onGyroRecalibrate,
   onAxes,
   onPause,
   onCameraCycle,
   onModeCycle,
   onReset,
+  combat = false,
+  onFire,
+  onMissile,
+  onFlare,
 }) => {
   const coarse = useCoarsePointer();
   const enabled = setting === 'on' || (setting === 'auto' && coarse);
@@ -150,6 +166,26 @@ export const TouchControls: React.FC<TouchControlsProps> = ({
     }
   }, [visible]);
 
+  const onFireRef = useRef(onFire);
+  onFireRef.current = onFire;
+  useEffect(() => {
+    if (!visible || !combat) onFireRef.current?.(false);
+  }, [visible, combat]);
+
+  const onVisibleRef = useRef(onVisibleChange);
+  onVisibleRef.current = onVisibleChange;
+  useEffect(() => {
+    onVisibleRef.current(visible);
+    return () => onVisibleRef.current(false);
+  }, [visible]);
+
+  const gyroLive = gyroEnabled && gyroStatus === 'live';
+  useEffect(() => {
+    axes.current.roll = 0;
+    axes.current.pitch = 0;
+    emit();
+  }, [gyroLive, emit]);
+
   if (!visible) return null;
 
   return (
@@ -171,7 +207,60 @@ export const TouchControls: React.FC<TouchControlsProps> = ({
         <button type="button" className="touch-btn" onClick={onReset}>
           RESET
         </button>
+        {gyroEnabled && (
+          <button
+            type="button"
+            className="touch-btn"
+            onClick={onGyroRecalibrate}
+            title="Hold the device in your neutral pose, then tap"
+          >
+            RECAL GYRO
+          </button>
+        )}
       </div>
+      {combat && (
+        <div className="touch-combat">
+          <button
+            type="button"
+            className="touch-btn touch-btn-flare"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              onFlare?.();
+            }}
+          >
+            FLARE
+          </button>
+          <button
+            type="button"
+            className="touch-btn touch-btn-missile"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              onMissile?.();
+            }}
+          >
+            MSL
+          </button>
+          <button
+            type="button"
+            className="touch-btn touch-btn-fire"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+              onFire?.(true);
+            }}
+            onPointerUp={() => onFire?.(false)}
+            onPointerCancel={() => onFire?.(false)}
+            onLostPointerCapture={() => onFire?.(false)}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            FIRE
+          </button>
+        </div>
+      )}
       <Stick
         side="left"
         label="THR / YAW"
@@ -181,15 +270,25 @@ export const TouchControls: React.FC<TouchControlsProps> = ({
           emit();
         }}
       />
-      <Stick
-        side="right"
-        label="PITCH / ROLL"
-        onChange={(x, y) => {
-          axes.current.roll = x;
-          axes.current.pitch = y;
-          emit();
-        }}
-      />
+      {gyroLive ? (
+        <div className="touch-stick touch-stick-right" aria-label="Gyro steering">
+          <span className="touch-stick-label">GYRO PITCH / ROLL</span>
+        </div>
+      ) : (
+        <Stick
+          side="right"
+          label={
+            gyroEnabled && gyroStatus === 'pending'
+              ? 'PITCH / ROLL (tap for GYRO)'
+              : 'PITCH / ROLL'
+          }
+          onChange={(x, y) => {
+            axes.current.roll = x;
+            axes.current.pitch = y;
+            emit();
+          }}
+        />
+      )}
     </div>
   );
 };

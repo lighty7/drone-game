@@ -28,6 +28,9 @@ export class GameSim {
             throw takeFromExternrefTable0(ret[0]);
         }
     }
+    clear_enemies() {
+        wasm.gamesim_clear_enemies(this.__wbg_ptr);
+    }
     /**
      * @returns {string}
      */
@@ -44,11 +47,69 @@ export class GameSim {
         }
     }
     /**
+     * @returns {string}
+     */
+    drain_events_json() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.gamesim_drain_events_json(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @returns {number}
      */
     dt() {
         const ret = wasm.gamesim_dt(this.__wbg_ptr);
         return ret;
+    }
+    /**
+     * @returns {Float64Array}
+     */
+    entities() {
+        const ret = wasm.gamesim_entities(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
+    }
+    /**
+     * @returns {boolean}
+     */
+    fire_flare() {
+        const ret = wasm.gamesim_fire_flare(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @param {number} x
+     * @param {number} y
+     * @param {number} z
+     */
+    fire_gun(x, y, z) {
+        wasm.gamesim_fire_gun(this.__wbg_ptr, x, y, z);
+    }
+    /**
+     * @param {number} x
+     * @param {number} y
+     * @param {number} z
+     * @returns {boolean}
+     */
+    fire_missile(x, y, z) {
+        const ret = wasm.gamesim_fire_missile(this.__wbg_ptr, x, y, z);
+        return ret !== 0;
+    }
+    /**
+     * @returns {Float64Array}
+     */
+    lock_status() {
+        const ret = wasm.gamesim_lock_status(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
     }
     /**
      * @param {string} config_json
@@ -80,6 +141,13 @@ export class GameSim {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * @returns {boolean}
+     */
+    outside_border() {
+        const ret = wasm.gamesim_outside_border(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * @returns {string}
@@ -119,6 +187,14 @@ export class GameSim {
         }
     }
     /**
+     * @param {number} x
+     * @param {number} y
+     * @param {number} z
+     */
+    set_aim(x, y, z) {
+        wasm.gamesim_set_aim(this.__wbg_ptr, x, y, z);
+    }
+    /**
      * @param {number} throttle
      * @param {number} roll
      * @param {number} pitch
@@ -151,6 +227,21 @@ export class GameSim {
         wasm.gamesim_set_rates(this.__wbg_ptr, rc_rate, super_rate, expo);
     }
     /**
+     * @param {string} json
+     * @returns {Float64Array}
+     */
+    spawn_enemies(json) {
+        const ptr0 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.gamesim_spawn_enemies(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v2;
+    }
+    /**
      * @returns {Float64Array}
      */
     state() {
@@ -180,6 +271,15 @@ export class GameSim {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * @returns {Float64Array}
+     */
+    weapon_status() {
+        const ret = wasm.gamesim_weapon_status(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
     }
 }
 if (Symbol.dispose) GameSim.prototype[Symbol.dispose] = GameSim.prototype.free;

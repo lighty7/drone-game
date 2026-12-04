@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import {
   DEFAULT_KEYBINDS,
   type ControlInput,
@@ -42,6 +43,8 @@ export interface InputCallbacks {
   onReset: () => void;
   onToggleSettings: () => void;
   onTogglePause: () => void;
+  onFireMissile?: () => void;
+  onFireFlare?: () => void;
 }
 
 export interface InputConfig {
@@ -52,6 +55,21 @@ export interface InputConfig {
   gamepadExpo: number;
   keybinds: KeyBindings;
 }
+
+export interface GyroConfig {
+  enabled: boolean;
+  sensitivity: number;
+  deadzone: number;
+  invertPitch: boolean;
+  smoothing: number;
+}
+
+export type GyroStatus = 'off' | 'pending' | 'live' | 'unavailable' | 'denied';
+
+/** Tilt angle (rad) that maps to full stick deflection at sensitivity 1. */
+const GYRO_FULL_RAD = (30 * Math.PI) / 180;
+const GYRO_Q_BACK = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+const GYRO_Z_AXIS = new THREE.Vector3(0, 0, 1);
 
 export class InputManager {
   private readonly keys = new Set<string>();
@@ -80,14 +98,55 @@ export class InputManager {
   private touchHeld = false;
   private lastGamepadButtons: boolean[] = [];
 
+  // Combat inputs
+  private combatActive = false;
+  private mouseFire = false;
+  private touchFire = false;
+  private gpFire = false;
+
+  // Gyro (deviceorientation) state
+  private gyroCfg: GyroConfig = {
+    enabled: false,
+    sensitivity: 1,
+    deadzone: 0.05,
+    invertPitch: false,
+    smoothing: 0.3,
+  };
+  private touchVisible = false;
+  private gyroAttached = false;
+  private gyroPermission: 'unknown' | 'granted' | 'denied' = 'unknown';
+  private gyroNoSensor = false;
+  private gyroHaveData = false;
+  private gyroNeedsCalib = true;
+  private gyroLastEventMs = 0;
+  private readonly gyroQ = new THREE.Quaternion();
+  private readonly gyroNeutralInv = new THREE.Quaternion();
+  private readonly gyroRel = new THREE.Quaternion();
+  private readonly gyroQs = new THREE.Quaternion();
+  private readonly gyroEuler = new THREE.Euler();
+  private readonly gyroVec = new THREE.Vector3();
+  private gyroRawPitch = 0; // [-1,1] before smoothing
+  private gyroRawRoll = 0;
+  private gyroPitch = 0;
+  private gyroRoll = 0;
+
   constructor(callbacks: InputCallbacks) {
     this.callbacks = callbacks;
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
+    window.addEventListener('pointerdown', this.handleGestureForGyro, true);
+    window.addEventListener('pointerdown', this.handleMouseDown);
+    window.addEventListener('pointerup', this.handleMouseUp);
+    window.addEventListener('pointercancel', this.handleMouseUp);
   }
 
   dispose(): void {
+    window.removeEventListener('pointerdown', this.handleGestureForGyro, true);
+    window.removeEventListener('pointerdown', this.handleMouseDown);
+    window.removeEventListener('pointerup', this.handleMouseUp);
+    window.removeEventListener('pointercancel', this.handleMouseUp);
+    this.detachGyro();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
@@ -102,9 +161,246 @@ export class InputManager {
     this.keybinds = { ...DEFAULT_KEYBINDS, ...cfg.keybinds };
   }
 
+  setGyroConfig(cfg: GyroConfig): void {
+    this.gyroCfg = {
+      enabled: cfg.enabled,
+      sensitivity: clamp(cfg.sensitivity, 0.3, 3),
+      deadzone: clamp(cfg.deadzone, 0, 0.3),
+      invertPitch: cfg.invertPitch,
+      smoothing: clamp(cfg.smoothing, 0, 1),
+    };
+    this.refreshGyro();
+  }
+
+  /** Gyro only runs while the on-screen touch controls are visible. */
+  setTouchVisible(visible: boolean): void {
+    this.touchVisible = visible;
+    this.refreshGyro();
+  }
+
+  /** Re-zero the neutral pose to wherever the device is held now. */
+  recalibrateGyro(): void {
+    this.gyroNeedsCalib = true;
+  }
+
+  getGyroStatus(): GyroStatus {
+    if (!this.gyroCfg.enabled || !this.touchVisible) return 'off';
+    if (this.gyroNoSensor || typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+      return 'unavailable';
+    }
+    if (this.gyroPermission === 'denied') return 'denied';
+    return this.gyroLive() ? 'live' : 'pending';
+  }
+
+  private gyroLive(): boolean {
+    return (
+      this.gyroCfg.enabled &&
+      this.touchVisible &&
+      this.gyroAttached &&
+      !this.gyroNoSensor &&
+      this.gyroHaveData &&
+      !this.gyroNeedsCalib &&
+      performance.now() - this.gyroLastEventMs < 500
+    );
+  }
+
+  private refreshGyro(): void {
+    const want = this.gyroCfg.enabled && this.touchVisible;
+    if (want) {
+      this.attachGyro(false);
+    } else {
+      this.detachGyro();
+    }
+  }
+
+  private handleGestureForGyro = (): void => {
+    if (
+      this.gyroCfg.enabled &&
+      this.touchVisible &&
+      !this.gyroAttached &&
+      this.gyroPermission !== 'denied' &&
+      !this.gyroNoSensor
+    ) {
+      this.attachGyro(true);
+    }
+  };
+
+  private attachGyro(fromGesture: boolean): void {
+    if (this.gyroAttached || this.gyroNoSensor) return;
+    if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+      this.gyroNoSensor = true;
+      return;
+    }
+    const DOE = (window as unknown as {
+      DeviceOrientationEvent: { requestPermission?: () => Promise<string> };
+    }).DeviceOrientationEvent;
+    const begin = () => {
+      if (this.gyroAttached) return;
+      this.gyroPermission = 'granted';
+      this.gyroAttached = true;
+      this.gyroNeedsCalib = true;
+      this.gyroHaveData = false;
+      window.addEventListener('deviceorientation', this.handleOrientation);
+    };
+    if (typeof DOE.requestPermission === 'function') {
+      // iOS-style permission: needs a user gesture.
+      if (!fromGesture) return;
+      try {
+        DOE.requestPermission()
+          .then((res) => {
+            if (res === 'granted') {
+              begin();
+            } else {
+              this.gyroPermission = 'denied';
+            }
+          })
+          .catch(() => {
+            this.gyroPermission = 'denied';
+          });
+      } catch {
+        this.gyroPermission = 'denied';
+      }
+      return;
+    }
+    begin();
+  }
+
+  private detachGyro(): void {
+    if (this.gyroAttached) {
+      window.removeEventListener('deviceorientation', this.handleOrientation);
+    }
+    this.gyroAttached = false;
+    this.gyroHaveData = false;
+    this.gyroNeedsCalib = true;
+    this.gyroRawPitch = 0;
+    this.gyroRawRoll = 0;
+    this.gyroPitch = 0;
+    this.gyroRoll = 0;
+  }
+
+  private screenAngleRad(): number {
+    let angle = 0;
+    try {
+      const so = typeof screen !== 'undefined' ? screen.orientation : undefined;
+      if (so && typeof so.angle === 'number') {
+        angle = so.angle;
+      } else if (typeof (window as unknown as { orientation?: number }).orientation === 'number') {
+        angle = (window as unknown as { orientation: number }).orientation;
+      }
+    } catch {
+      angle = 0;
+    }
+    return (angle * Math.PI) / 180;
+  }
+
+  private handleOrientation = (e: DeviceOrientationEvent): void => {
+    if (e.alpha === null && e.beta === null && e.gamma === null) {
+      // Desktop browsers fire a null event when no sensor exists.
+      if (!this.gyroHaveData) this.gyroNoSensor = true;
+      return;
+    }
+    const d2r = Math.PI / 180;
+    const alpha = (e.alpha ?? 0) * d2r;
+    const beta = (e.beta ?? 0) * d2r;
+    const gamma = (e.gamma ?? 0) * d2r;
+
+    // Device -> world quaternion (same construction as three.js DeviceOrientationControls).
+    this.gyroEuler.set(beta, alpha, -gamma, 'YXZ');
+    this.gyroQ.setFromEuler(this.gyroEuler);
+    this.gyroQ.multiply(GYRO_Q_BACK);
+    this.gyroQ.multiply(this.gyroQs.setFromAxisAngle(GYRO_Z_AXIS, -this.screenAngleRad()));
+
+    this.gyroLastEventMs = performance.now();
+    this.gyroHaveData = true;
+    if (this.gyroNeedsCalib) {
+      this.gyroNeutralInv.copy(this.gyroQ).invert();
+      this.gyroNeedsCalib = false;
+      this.gyroRawPitch = 0;
+      this.gyroRawRoll = 0;
+      return;
+    }
+
+    // Rotation relative to the neutral pose, expressed in neutral screen axes
+    // (x right, y up on screen, z toward the player). Reading tilt from rotated axes
+    // avoids Euler gimbal flips of raw beta/gamma.
+    this.gyroRel.copy(this.gyroNeutralInv).multiply(this.gyroQ);
+    // Top edge tipping away from the player => nose down => forward pitch (+).
+    const up = this.gyroVec.set(0, 1, 0).applyQuaternion(this.gyroRel);
+    const pitchRad = Math.asin(clamp(-up.z, -1, 1));
+    // Right edge dipping => roll right (+).
+    const right = this.gyroVec.set(1, 0, 0).applyQuaternion(this.gyroRel);
+    const rollRad = Math.asin(clamp(-right.y, -1, 1));
+
+    const scale = this.gyroCfg.sensitivity / GYRO_FULL_RAD;
+    this.gyroRawPitch = clamp(pitchRad * scale, -1, 1) * (this.gyroCfg.invertPitch ? -1 : 1);
+    this.gyroRawRoll = clamp(rollRad * scale, -1, 1);
+  };
+
+  private sampleGyroAxes(dt: number): { roll: number; pitch: number } {
+    const dz = this.gyroCfg.deadzone;
+    const tp = applyDeadzone(this.gyroRawPitch, dz);
+    const tr = applyDeadzone(this.gyroRawRoll, dz);
+    const tau = 0.12 * this.gyroCfg.smoothing;
+    const a = tau <= 0.002 ? 1 : 1 - Math.exp(-Math.max(0, dt) / tau);
+    this.gyroPitch += (tp - this.gyroPitch) * a;
+    this.gyroRoll += (tr - this.gyroRoll) * a;
+    return { roll: this.gyroRoll, pitch: this.gyroPitch };
+  }
+
+  /** Combat mode: enables gun/missile/flare inputs. */
+  setCombatActive(active: boolean): void {
+    this.combatActive = active;
+    if (!active) {
+      this.mouseFire = false;
+      this.touchFire = false;
+      this.gpFire = false;
+    }
+  }
+
+  setTouchFire(held: boolean): void {
+    this.touchFire = held && this.combatActive;
+  }
+
+  /** True while any gun trigger (key, left mouse, gamepad R2, touch FIRE) is held. */
+  getFireHeld(): boolean {
+    if (!this.combatActive || !this.flightActive) return false;
+    return (
+      this.keys.has(this.keybinds.fireGun) || this.mouseFire || this.touchFire || this.gpFire
+    );
+  }
+
+  triggerMissile(): void {
+    if (this.combatActive && this.flightActive) this.callbacks.onFireMissile?.();
+  }
+
+  triggerFlare(): void {
+    if (this.combatActive && this.flightActive) this.callbacks.onFireFlare?.();
+  }
+
+  private handleMouseDown = (e: PointerEvent): void => {
+    if (!this.combatActive || !this.flightActive || this.captureMode) return;
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    const t = e.target;
+    if (
+      t instanceof Element &&
+      t.closest('button, input, select, textarea, a, [role="dialog"], .modal-backdrop, .touch-root')
+    ) {
+      return;
+    }
+    this.mouseFire = true;
+  };
+
+  private handleMouseUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    this.mouseFire = false;
+  };
+
   setFlightActive(active: boolean): void {
     this.flightActive = active;
     if (!active) {
+      this.mouseFire = false;
+      this.touchFire = false;
+      this.gpFire = false;
       this.keys.clear();
       this.kbPitch = 0;
       this.kbRoll = 0;
@@ -159,6 +455,7 @@ export class InputManager {
 
   private handleBlur = (): void => {
     this.keys.clear();
+    this.mouseFire = false;
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -194,6 +491,10 @@ export class InputManager {
       this.callbacks.onCameraCycle();
     } else if (e.code === this.keybinds.resetFlight) {
       this.callbacks.onReset();
+    } else if (e.code === this.keybinds.fireMissile) {
+      this.triggerMissile();
+    } else if (e.code === this.keybinds.fireFlare) {
+      this.triggerFlare();
     } else if (e.code === this.keybinds.pause || e.code === 'Escape') {
       this.callbacks.onTogglePause();
     } else if (e.code === 'Tab') {
@@ -239,6 +540,11 @@ export class InputManager {
       if (pressedNow(3)) this.callbacks.onCameraCycle();
       if (pressedNow(9)) this.callbacks.onTogglePause();
       if (pressedNow(8)) this.callbacks.onReset();
+      if (pressedNow(6) || pressedNow(5)) this.triggerMissile();
+      if (pressedNow(1)) this.triggerFlare();
+      this.gpFire = this.combatActive && Boolean(btns[7]);
+    } else {
+      this.gpFire = false;
     }
     this.lastGamepadButtons = btns;
 
@@ -323,12 +629,20 @@ export class InputManager {
     );
 
     const gp = this.sampleGamepad();
-    if (this.touchHeld && !anyKeyboardAxis) {
+    const gyroLive = this.gyroLive();
+    if ((this.touchHeld || gyroLive) && !anyKeyboardAxis) {
       this.activeSource = 'touch';
+      let rollIn = this.touchRoll;
+      let pitchIn = this.touchPitch;
+      if (gyroLive) {
+        const g = this.sampleGyroAxes(dt);
+        rollIn = g.roll;
+        pitchIn = g.pitch;
+      }
       return {
         throttle: clamp(0.5 + 0.5 * applyExpo(this.touchThr, this.expo), 0, 1),
-        roll: clamp(applyExpo(this.touchRoll, this.expo), -1, 1),
-        pitch: clamp(applyExpo(this.touchPitch, this.expo), -1, 1),
+        roll: clamp(applyExpo(rollIn, this.expo), -1, 1),
+        pitch: clamp(applyExpo(pitchIn, this.expo), -1, 1),
         yaw: clamp(applyExpo(this.touchYaw, this.expo), -1, 1),
       };
     }

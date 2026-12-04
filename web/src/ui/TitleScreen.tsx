@@ -12,6 +12,7 @@ interface TitleScreenProps {
   audioMuted: boolean;
   onPlay: () => void;
   onFreeFlight: () => void;
+  onCombat: () => void;
   onSettings: () => void;
   onControls: () => void;
   onCredits: () => void;
@@ -24,7 +25,7 @@ interface TitleScreenProps {
 }
 
 interface MenuEntry {
-  id: 'play' | 'free_flight' | 'hangar' | 'settings' | 'controls' | 'credits' | 'quit';
+  id: 'play' | 'free_flight' | 'combat' | 'hangar' | 'settings' | 'controls' | 'credits' | 'quit';
   label: string;
   badge?: string;
   disabled?: boolean;
@@ -60,6 +61,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   audioMuted,
   onPlay,
   onFreeFlight,
+  onCombat,
   onSettings,
   onControls,
   onCredits,
@@ -81,6 +83,14 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         id: 'free_flight',
         label: 'Free Flight',
         summary: 'No contract and no deadline. Customize forest density and time of day before launch.',
+      },
+      {
+        id: 'combat',
+        label: 'Combat',
+        badge: backend === 'wasm' ? undefined : 'WASM ONLY',
+        disabled: backend !== 'wasm',
+        summary:
+          'Armed drone arena. Gun, lock-on missiles and flares against hunters that chase you and couriers that flee.',
       },
       {
         id: 'hangar',
@@ -110,7 +120,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         summary: 'Return to the Drone Courier title screen.',
       },
     ],
-    [],
+    [backend],
   );
 
   const activateEntry = (idx: number) => {
@@ -127,6 +137,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         break;
       case 'free_flight':
         onFreeFlight();
+        break;
+      case 'combat':
+        onCombat();
         break;
       case 'settings':
         onSettings();

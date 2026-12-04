@@ -60,6 +60,7 @@ interface HudOverlayProps {
   cameraMode: CameraMode;
   backend: SimBackend;
   inputSource: 'keyboard' | 'gamepad' | 'touch';
+  borderWarning?: { outside: boolean; countdownSec: number | null };
   hintTier: HintTier;
   audioMuted: boolean;
   minimapRotating: boolean;
@@ -91,6 +92,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   cameraMode,
   backend,
   inputSource,
+  borderWarning,
   hintTier,
   audioMuted,
   minimapRotating,
@@ -222,6 +224,14 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         {telemetry.crashed && (
           <div className="hud-alert danger">
             CRASH DETECTED - PRESS [R] TO RESET
+          </div>
+        )}
+        {!telemetry.crashed && borderWarning?.outside && (
+          <div className="hud-alert danger">
+            RETURN TO AREA
+            {borderWarning.countdownSec !== null
+              ? ` - ${Math.ceil(borderWarning.countdownSec)}s`
+              : ''}
           </div>
         )}
         {!telemetry.crashed && critBattery && (

@@ -10,6 +10,8 @@ export interface TreeObstacle {
   z: number;
   trunkRadius: number;
   trunkHeight: number;
+  /** Total collision height from base z. */
+  height?: number;
   canopyRadius: number;
   canopyHeight: number;
 }
@@ -83,6 +85,28 @@ export function sampleTerrainHeight(grid: TerrainGrid | null, x: number, y: numb
   const hx0 = h00 + (h10 - h00) * tx;
   const hx1 = h01 + (h11 - h01) * tx;
   return hx0 + (hx1 - hx0) * ty;
+}
+
+/**
+ * Height of the rendered terrain mesh at (x, y). The mesh is triangulated with the diagonal
+ * from (col+1,row) to (col,row+1), so this mirrors that triangle split exactly.
+ */
+export function sampleMeshHeight(grid: TerrainGrid | null, x: number, y: number): number {
+  if (!grid) return 0;
+  const { size_m, n, heights } = grid;
+  const half = size_m * 0.5;
+  const u = Math.max(0, Math.min(n - 1, ((x + half) / size_m) * (n - 1)));
+  const v = Math.max(0, Math.min(n - 1, ((y + half) / size_m) * (n - 1)));
+  const ix = Math.min(n - 2, Math.floor(u));
+  const iy = Math.min(n - 2, Math.floor(v));
+  const tx = u - ix;
+  const ty = v - iy;
+  const h00 = heights[iy * n + ix] ?? 0;
+  const h10 = heights[iy * n + ix + 1] ?? 0;
+  const h01 = heights[(iy + 1) * n + ix] ?? 0;
+  const h11 = heights[(iy + 1) * n + ix + 1] ?? 0;
+  if (tx + ty <= 1) return h00 + (h10 - h00) * tx + (h01 - h00) * ty;
+  return h11 + (h01 - h11) * (1 - tx) + (h10 - h11) * (1 - ty);
 }
 
 type AnyRecord = Record<string, unknown>;
@@ -162,13 +186,14 @@ export function parseObstacles(json: string, terrain: TerrainGrid | null = null)
       const canopyRadius = num(obj.canopy_radius ?? obj.radius ?? obj.r, height * 0.28);
       const trunkRadius = num(obj.trunk_radius, Math.max(0.22, canopyRadius * 0.14));
       const trunkHeight = num(obj.trunk_height, height * 0.34);
-      const canopyHeight = num(obj.canopy_height, Math.max(1.5, height - trunkHeight * 0.6));
+      const canopyHeight = num(obj.canopy_height, Math.max(1.0, height - trunkHeight * 0.6));
       trees.push({
         x: pos.x,
         y: pos.y,
         z: groundZ,
         trunkRadius,
         trunkHeight,
+        height,
         canopyRadius,
         canopyHeight,
       });

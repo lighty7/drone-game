@@ -13,6 +13,18 @@ interface SimLike {
   obstacles_json(): string;
   terrain_grid_json(n: number): string;
   reset(seed: number): void;
+  // Combat API (wasm backend only; absent on the mock sim).
+  spawn_enemies?(json: string): Float64Array;
+  clear_enemies?(): void;
+  set_aim?(x: number, y: number, z: number): void;
+  fire_gun?(x: number, y: number, z: number): void;
+  fire_missile?(x: number, y: number, z: number): boolean;
+  fire_flare?(): boolean;
+  entities?(): Float64Array;
+  drain_events_json?(): string;
+  lock_status?(): Float64Array;
+  weapon_status?(): Float64Array;
+  outside_border?(): boolean;
 }
 
 interface WorkerScopeLike {
@@ -33,6 +45,7 @@ let paused = false;
 let accumulator = 0;
 let lastPerfMs = 0;
 let loopTimer: ReturnType<typeof setInterval> | null = null;
+let combatEnabled = false;
 
 async function getDefaultConfig(): Promise<{ configJson: string; backend: SimBackend }> {
   try {
@@ -67,6 +80,27 @@ function postStateSnapshot(): void {
   const transfer = new Float64Array(STATE_LEN);
   transfer.set(raw.subarray(0, STATE_LEN));
   workerSelf.postMessage({ type: 'state', state: transfer, backend }, [transfer.buffer]);
+  postCombatSnapshot();
+}
+
+function postCombatSnapshot(): void {
+  if (!sim || !combatEnabled || backend !== 'wasm' || !sim.entities) return;
+  const raw = sim.entities();
+  const entities = new Float64Array(raw.length);
+  entities.set(raw);
+  const lock = sim.lock_status ? Array.from(sim.lock_status()) : [0, 0, 0];
+  const weapon = sim.weapon_status ? Array.from(sim.weapon_status()) : [0, 0, 0, 0, 0];
+  workerSelf.postMessage(
+    {
+      type: 'combat',
+      entities,
+      events: sim.drain_events_json ? sim.drain_events_json() : '[]',
+      lock,
+      weapon,
+      outside: sim.outside_border ? sim.outside_border() : false,
+    },
+    [entities.buffer],
+  );
 }
 
 function startLoop(): void {
@@ -145,6 +179,7 @@ workerSelf.onmessage = async (ev: MessageEvent<WorkerInMessage>) => {
         const seed = msg.seed ?? 1337;
         sim.reset(seed);
         accumulator = 0;
+        combatEnabled = false;
         workerSelf.postMessage({
           type: 'world',
           terrainJson: sim.terrain_grid_json(terrainResolution),
@@ -163,6 +198,28 @@ workerSelf.onmessage = async (ev: MessageEvent<WorkerInMessage>) => {
         break;
       case 'apply_upgrades':
         sim?.apply_upgrades(msg.json);
+        break;
+      case 'spawn_enemies':
+        if (sim?.spawn_enemies && backend === 'wasm') {
+          combatEnabled = true;
+          sim.spawn_enemies(msg.json);
+        }
+        break;
+      case 'clear_enemies':
+        sim?.clear_enemies?.();
+        combatEnabled = false;
+        break;
+      case 'aim':
+        if (backend === 'wasm') sim?.set_aim?.(msg.x, msg.y, msg.z);
+        break;
+      case 'fire_gun':
+        if (backend === 'wasm') sim?.fire_gun?.(msg.x, msg.y, msg.z);
+        break;
+      case 'fire_missile':
+        if (backend === 'wasm') sim?.fire_missile?.(msg.x, msg.y, msg.z);
+        break;
+      case 'fire_flare':
+        if (backend === 'wasm') sim?.fire_flare?.();
         break;
     }
   } catch (err) {

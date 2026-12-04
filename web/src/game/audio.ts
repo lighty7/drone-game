@@ -275,6 +275,99 @@ export class GameAudio {
     osc.stop(t + 0.075);
   }
 
+  /** One-shot synth tone/sweep through the effects bus (combat sounds). */
+  private tone(
+    type: OscillatorType,
+    f0: number,
+    f1: number,
+    dur: number,
+    peak: number,
+    delay = 0,
+  ): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running' || !this.effectsGain) return;
+    const t = this.ctx.currentTime + delay;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(f0, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(peak, t + Math.min(0.006, dur * 0.3));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g);
+    g.connect(this.effectsGain);
+    osc.start(t);
+    osc.stop(t + dur + 0.01);
+  }
+
+  /** Short filtered-noise burst (explosions, muzzle crack). */
+  private noiseBurst(dur: number, peak: number, lowpassHz: number): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running' || !this.effectsGain) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filt = ctx.createBiquadFilter();
+    filt.type = 'lowpass';
+    filt.frequency.setValueAtTime(lowpassHz, t);
+    filt.frequency.exponentialRampToValueAtTime(Math.max(80, lowpassHz * 0.15), t + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(peak, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(filt);
+    filt.connect(g);
+    g.connect(this.effectsGain);
+    src.start(t);
+  }
+
+  playGunShot(): void {
+    this.tone('square', 920, 180, 0.05, 0.035);
+    this.noiseBurst(0.04, 0.03, 5000);
+  }
+
+  playMissileLaunch(): void {
+    this.noiseBurst(0.5, 0.07, 2400);
+    this.tone('sawtooth', 180, 620, 0.4, 0.04);
+  }
+
+  playFlareLaunch(): void {
+    this.noiseBurst(0.22, 0.04, 6500);
+    this.tone('triangle', 1400, 700, 0.18, 0.03);
+  }
+
+  playExplosion(big = false): void {
+    this.noiseBurst(big ? 0.9 : 0.5, big ? 0.16 : 0.1, big ? 1600 : 2400);
+    this.tone('sine', big ? 120 : 160, 38, big ? 0.7 : 0.4, big ? 0.12 : 0.08);
+  }
+
+  playHitMarker(): void {
+    this.tone('triangle', 1500, 1900, 0.04, 0.045);
+  }
+
+  playPlayerHit(): void {
+    this.noiseBurst(0.18, 0.1, 1800);
+    this.tone('square', 150, 70, 0.2, 0.06);
+  }
+
+  /** Lock tone: acquiring = soft pulse, locked = high steady chirp. */
+  playLockTone(locked: boolean): void {
+    if (locked) {
+      this.tone('square', 1900, 1900, 0.09, 0.03);
+      this.tone('square', 1900, 1900, 0.09, 0.03, 0.12);
+    } else {
+      this.tone('sine', 900, 1000, 0.06, 0.04);
+    }
+  }
+
+  playMissileWarning(): void {
+    this.tone('square', 1050, 1050, 0.1, 0.05);
+    this.tone('square', 780, 780, 0.1, 0.05, 0.12);
+  }
+
   reset(): void {
     this.timerSec = 0;
   }

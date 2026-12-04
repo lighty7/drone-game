@@ -17,6 +17,17 @@ declare module '../../../crates/game-wasm/pkg' {
     terrain_grid_json(n: number): string;
     reset(seed: number): void;
     recording_json(): string;
+    spawn_enemies(json: string): Float64Array;
+    clear_enemies(): void;
+    set_aim(x: number, y: number, z: number): void;
+    fire_gun(x: number, y: number, z: number): void;
+    fire_missile(x: number, y: number, z: number): boolean;
+    fire_flare(): boolean;
+    entities(): Float64Array;
+    drain_events_json(): string;
+    lock_status(): Float64Array;
+    weapon_status(): Float64Array;
+    outside_border(): boolean;
     free?(): void;
   }
 }

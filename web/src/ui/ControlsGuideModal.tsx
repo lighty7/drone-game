@@ -97,6 +97,11 @@ export const ControlsGuideModal: React.FC<ControlsGuideModalProps> = ({
               Gamepad Mode 2: Left Stick = Throttle / Yaw, Right Stick = Pitch / Roll, Y = Cycle
               Camera, Select = Reset, Start = Pause.
             </div>
+            <div className="help-note">
+              COMBAT: Gun = F / left mouse / gamepad R2 / touch FIRE. Missile = G / gamepad L2 or R1
+              / touch MSL (keep the crosshair on an enemy for 1.5 s to lock). Flare = V / gamepad B /
+              touch FLARE (breaks incoming missile locks). Aim follows the FPV camera axis.
+            </div>
           </section>
 
           <div className="guide-col-right">

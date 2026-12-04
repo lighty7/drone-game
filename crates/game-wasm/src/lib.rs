@@ -73,4 +73,48 @@ impl GameSim {
     pub fn recording_json(&self) -> String {
         self.inner.recording_json()
     }
+
+    pub fn spawn_enemies(&mut self, json: &str) -> Result<Vec<f64>, JsError> {
+        self.inner.spawn_enemies(json).map_err(err)
+    }
+
+    pub fn clear_enemies(&mut self) {
+        self.inner.clear_enemies();
+    }
+
+    pub fn set_aim(&mut self, x: f64, y: f64, z: f64) {
+        self.inner.set_aim(x, y, z);
+    }
+
+    pub fn fire_gun(&mut self, x: f64, y: f64, z: f64) {
+        self.inner.fire_gun(x, y, z);
+    }
+
+    pub fn fire_missile(&mut self, x: f64, y: f64, z: f64) -> bool {
+        self.inner.fire_missile(x, y, z)
+    }
+
+    pub fn fire_flare(&mut self) -> bool {
+        self.inner.fire_flare()
+    }
+
+    pub fn entities(&self) -> Vec<f64> {
+        self.inner.entities()
+    }
+
+    pub fn drain_events_json(&mut self) -> String {
+        self.inner.drain_events_json()
+    }
+
+    pub fn lock_status(&self) -> Vec<f64> {
+        self.inner.lock_status()
+    }
+
+    pub fn weapon_status(&self) -> Vec<f64> {
+        self.inner.weapon_status()
+    }
+
+    pub fn outside_border(&self) -> bool {
+        self.inner.outside_border()
+    }
 }
