@@ -1,0 +1,6 @@
+target/
+node_modules/
+dist/
+*.log
+.agy-settings.json
+.DS_Store
