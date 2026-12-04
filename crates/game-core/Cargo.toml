@@ -1,0 +1,10 @@
+[package]
+name = "game-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sim-core = { git = "https://github.com/lighty7/drone-sim", rev = "68a6a2f2b1e5" }
+glam = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

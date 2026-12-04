@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/game-core", "crates/game-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = true
