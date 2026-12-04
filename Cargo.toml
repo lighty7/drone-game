@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/game-core", "crates/game-wasm"]
+exclude = ["web/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

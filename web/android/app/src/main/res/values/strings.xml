@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Drone Delivery</string>
+    <string name="title_activity_main">Drone Delivery</string>
+    <string name="package_name">com.lighty7.dronedelivery</string>
+    <string name="custom_url_scheme">com.lighty7.dronedelivery</string>
+</resources>

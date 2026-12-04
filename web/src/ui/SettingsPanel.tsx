@@ -303,6 +303,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     <span>Gamepad throttle center = 0.5 hover</span>
                   </label>
 
+                  <label className="field" style={{ marginTop: 12 }}>
+                    <div className="field-row">
+                      <span>On-screen touch controls</span>
+                    </div>
+                    <select
+                      value={settings.touchControls}
+                      onChange={(e) =>
+                        update('touchControls', e.target.value as 'auto' | 'on' | 'off')
+                      }
+                    >
+                      <option value="auto">Auto (touch devices)</option>
+                      <option value="on">Always on</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </label>
+
                   <div className="help-note" style={{ marginTop: 12 }}>
                     Mode 2 Sticks: Left = Throttle / Yaw, Right = Pitch / Roll. D-pad + A/B
                     navigate menus.

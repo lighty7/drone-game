@@ -21,6 +21,7 @@ import { PauseMenu } from './PauseMenu';
 import { ResultScreen } from './ResultScreen';
 import { SettingsPanel, type SettingsTab } from './SettingsPanel';
 import { TitleScreen } from './TitleScreen';
+import { TouchControls, type TouchAxes } from './TouchControls';
 
 export interface AppProps {
   version: string;
@@ -29,7 +30,7 @@ export interface AppProps {
   settings: AppSettings;
   cameraMode: CameraMode;
   backend: SimBackend;
-  inputSource: 'keyboard' | 'gamepad';
+  inputSource: 'keyboard' | 'gamepad' | 'touch';
   terrainJson: string;
   obstaclesJson: string;
   worldVersion: number;
@@ -57,6 +58,9 @@ export interface AppProps {
   onCaptureKeyChange: (capturing: boolean) => void;
   onResetDefaults: () => void;
   onResetFlight: () => void;
+  onTouchAxes: (axes: TouchAxes | null) => void;
+  onCameraCycle: () => void;
+  onModeCycle: () => void;
   onPlayFromTitle: () => void;
   onQuitToTitle: () => void;
   onSelectContract: (contract: ContractSpec) => void;
@@ -116,6 +120,9 @@ export const App: React.FC<AppProps> = ({
   onCaptureKeyChange,
   onResetDefaults,
   onResetFlight,
+  onTouchAxes,
+  onCameraCycle,
+  onModeCycle,
   onPlayFromTitle,
   onQuitToTitle,
   onSelectContract,
@@ -149,6 +156,11 @@ export const App: React.FC<AppProps> = ({
     (mission.phase === 'fly_pickup' ||
       mission.phase === 'fly_delivery' ||
       mission.phase === 'free_flight');
+  const inFlightPhase =
+    mission.phase === 'fly_pickup' ||
+    mission.phase === 'fly_delivery' ||
+    mission.phase === 'free_flight';
+  const showTouch = inFlightPhase && !pauseOpen && !anySubModalOpen;
   const showHud = mission.phase !== 'loading' && mission.phase !== 'title';
 
   return (
@@ -187,6 +199,18 @@ export const App: React.FC<AppProps> = ({
           onReset={onResetFlight}
         />
       )}
+
+      <TouchControls
+        active={showTouch}
+        setting={settings.touchControls}
+        mode={settings.mode}
+        cameraMode={cameraMode}
+        onAxes={onTouchAxes}
+        onPause={() => onPauseToggle(true)}
+        onCameraCycle={onCameraCycle}
+        onModeCycle={onModeCycle}
+        onReset={onResetFlight}
+      />
 
       <TitleScreen
         open={showTitle}

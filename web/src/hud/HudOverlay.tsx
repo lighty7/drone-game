@@ -59,7 +59,7 @@ interface HudOverlayProps {
   mode: FlightMode;
   cameraMode: CameraMode;
   backend: SimBackend;
-  inputSource: 'keyboard' | 'gamepad';
+  inputSource: 'keyboard' | 'gamepad' | 'touch';
   hintTier: HintTier;
   audioMuted: boolean;
   minimapRotating: boolean;
@@ -123,7 +123,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           <span className={`hud-pill mode-${mode}`}>{FLIGHT_MODE_LABELS[mode]}</span>
           <span className="hud-pill">{CAMERA_MODE_LABELS[cameraMode]}</span>
           <span className="hud-pill muted">{backend.toUpperCase()}</span>
-          <span className="hud-pill muted">{inputSource === 'gamepad' ? 'PAD' : 'KBD'}</span>
+          <span className="hud-pill muted">{inputSource === 'gamepad' ? 'PAD' : inputSource === 'touch' ? 'TCH' : 'KBD'}</span>
           <span className="hud-pill muted">{HINT_TIER_LABELS[hintTier]}</span>
         </div>
 

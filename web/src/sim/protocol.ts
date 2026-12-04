@@ -164,6 +164,7 @@ export function formatKeyCode(code: string): string {
 export type GraphicsPreset = 'low' | 'medium' | 'high';
 export type ForestDensity = 'sparse' | 'standard' | 'dense';
 export type TimeOfDay = 'dawn' | 'midday' | 'dusk';
+export type TouchControlsSetting = 'auto' | 'on' | 'off';
 
 export interface AppSettings {
   cameraUptiltDeg: number;
@@ -189,6 +190,7 @@ export interface AppSettings {
   minimapRotating: boolean;
   freeFlightForestDensity: ForestDensity;
   freeFlightTimeOfDay: TimeOfDay;
+  touchControls: TouchControlsSetting;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -215,6 +217,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   minimapRotating: false,
   freeFlightForestDensity: 'standard',
   freeFlightTimeOfDay: 'midday',
+  touchControls: 'auto',
 };
 
 /**

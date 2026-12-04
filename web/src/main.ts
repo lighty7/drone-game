@@ -133,6 +133,10 @@ function loadSettings(): AppSettings {
       freeFlightTimeOfDay: isTimeOfDay(parsed.freeFlightTimeOfDay)
         ? parsed.freeFlightTimeOfDay
         : DEFAULT_SETTINGS.freeFlightTimeOfDay,
+      touchControls:
+        parsed.touchControls === 'on' || parsed.touchControls === 'off'
+          ? parsed.touchControls
+          : 'auto',
     };
   } catch {
     return { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
@@ -584,6 +588,13 @@ function main(): void {
           renderUi();
         },
         onResetFlight: resetFlight,
+        onTouchAxes: (a) =>
+          a ? input.setTouchAxes(a.yaw, a.throttle, a.roll, a.pitch) : input.releaseTouch(),
+        onCameraCycle: () => input.triggerCameraCycle(),
+        onModeCycle: () => {
+          syncSettingsToSystems({ ...settings, mode: ((settings.mode + 1) % 3) as FlightMode });
+          renderUi();
+        },
         onPlayFromTitle: openContractBoard,
         onQuitToTitle: quitToTitle,
         onSelectContract: (contract) => {

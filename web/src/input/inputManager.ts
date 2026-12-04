@@ -71,7 +71,13 @@ export class InputManager {
 
   private flightActive = false;
   private captureMode = false;
-  private activeSource: 'keyboard' | 'gamepad' = 'keyboard';
+  private activeSource: 'keyboard' | 'gamepad' | 'touch' = 'keyboard';
+  // Raw touch stick values in [-1, 1] (up = positive for throttle/pitch)
+  private touchYaw = 0;
+  private touchThr = 0;
+  private touchRoll = 0;
+  private touchPitch = 0;
+  private touchHeld = false;
   private lastGamepadButtons: boolean[] = [];
 
   constructor(callbacks: InputCallbacks) {
@@ -104,14 +110,44 @@ export class InputManager {
       this.kbRoll = 0;
       this.kbYaw = 0;
       this.kbThrottleStick = 0;
+      this.clearTouch();
     }
+  }
+
+  /** Raw stick deflections [-1,1]; `held` true while any stick has a finger on it. */
+  setTouchAxes(yaw: number, throttle: number, roll: number, pitch: number): void {
+    if (!this.flightActive) {
+      this.clearTouch();
+      return;
+    }
+    this.touchYaw = clamp(yaw, -1, 1);
+    this.touchThr = clamp(throttle, -1, 1);
+    this.touchRoll = clamp(roll, -1, 1);
+    this.touchPitch = clamp(pitch, -1, 1);
+    this.touchHeld = true;
+  }
+
+  releaseTouch(): void {
+    this.clearTouch();
+  }
+
+  triggerCameraCycle(): void {
+    this.callbacks.onCameraCycle();
+  }
+
+  private clearTouch(): void {
+    this.touchYaw = 0;
+    this.touchThr = 0;
+    this.touchRoll = 0;
+    this.touchPitch = 0;
+    this.touchHeld = false;
   }
 
   setCaptureMode(capturing: boolean): void {
     this.captureMode = capturing;
   }
 
-  getActiveSource(): 'keyboard' | 'gamepad' {
+  getActiveSource(): 'keyboard' | 'gamepad' | 'touch' {
     return this.activeSource;
   }
 
@@ -287,6 +323,16 @@ export class InputManager {
     );
 
     const gp = this.sampleGamepad();
+    if (this.touchHeld && !anyKeyboardAxis) {
+      this.activeSource = 'touch';
+      return {
+        throttle: clamp(0.5 + 0.5 * applyExpo(this.touchThr, this.expo), 0, 1),
+        roll: clamp(applyExpo(this.touchRoll, this.expo), -1, 1),
+        pitch: clamp(applyExpo(this.touchPitch, this.expo), -1, 1),
+        yaw: clamp(applyExpo(this.touchYaw, this.expo), -1, 1),
+      };
+    }
+    if (this.activeSource === 'touch') this.activeSource = 'keyboard';
     if (gp && !anyKeyboardAxis && this.activeSource === 'gamepad') {
       return gp;
     }

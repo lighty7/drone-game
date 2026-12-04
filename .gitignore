@@ -4,3 +4,11 @@ dist/
 *.log
 .agy-settings.json
 .DS_Store
+web/src-tauri/target/
+web/src-tauri/gen/
+web/android/app/build/
+web/android/.gradle/
+web/android/build/
+web/android/local.properties
+web/android/app/src/main/assets/public/
+web/android/capacitor-cordova-android-plugins/
