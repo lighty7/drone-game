@@ -272,7 +272,21 @@ impl Controller {
         let idle = agl < 0.15 && thrust_des < 0.9 * weight;
         if idle {
             self.rate_int = DVec3::ZERO;
-            return mix_x_quad(thrust_des, DVec3::ZERO, ctx.rho, cfg);
+            // Keep a little yaw authority on the ground so the pilot can turn before take-off.
+            // Limited so the motor differential cannot lift the drone off by itself.
+            let yaw_target = match rate_sp {
+                Some(r) => r.z,
+                None => yaw_rate_sp,
+            };
+            let tau_z = if yaw_target.abs() > 1e-6 {
+                let izz = cfg.drone.inertia_diag[2].max(1e-6);
+                let kq_over_kt = cfg.drone.rotor.k_q / cfg.drone.rotor.k_t.max(1e-12);
+                let max_tau = 0.3 * weight * 4.0 * kq_over_kt;
+                (izz * RATE_KP.z * (yaw_target - s.omega_body.z)).clamp(-max_tau, max_tau)
+            } else {
+                0.0
+            };
+            return mix_x_quad(thrust_des, DVec3::new(0.0, 0.0, tau_z), ctx.rho, cfg);
         }
 
         let omega_sp = match rate_sp {

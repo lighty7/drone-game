@@ -235,3 +235,16 @@ fn terrain_grid_and_reset() {
     assert_eq!(sim.state()[0], 0.0);
     assert!(sim.recording_json().contains("\"inputs\":[]"));
 }
+
+#[test]
+fn yaw_works_on_ground_in_gps_and_acro() {
+    for (mode, thr) in [(1, 0.5), (2, 0.2)] {
+        let mut sim = flat();
+        sim.set_mode(mode).unwrap();
+        sim.set_input(thr, 0.0, 0.0, 1.0);
+        run(&mut sim, 2.0);
+        let s = sim.state();
+        assert!(s[13].abs() > 0.2 || s[7].abs() > 0.1, "mode {mode}: no yaw, wz {}", s[13]);
+        assert!(s[3] < 0.5, "mode {mode}: lifted off, z {}", s[3]);
+    }
+}
