@@ -34,6 +34,17 @@ let accumulator = 0;
 let lastPerfMs = 0;
 let loopTimer: ReturnType<typeof setInterval> | null = null;
 
+async function getDefaultConfig(): Promise<{ configJson: string; backend: SimBackend }> {
+  try {
+    const pkg = await import('../../../crates/game-wasm/pkg');
+    await pkg.default();
+    return { configJson: pkg.GameSim.default_config(), backend: 'wasm' };
+  } catch (err) {
+    console.warn('[sim.worker] wasm unavailable, using mock default_config:', err);
+    return { configJson: MockGameSim.default_config(), backend: 'mock' };
+  }
+}
+
 async function createSim(configJson: string, seed: number): Promise<{ instance: SimLike; backend: SimBackend }> {
   try {
     const pkg = await import('../../../crates/game-wasm/pkg');
@@ -42,7 +53,7 @@ async function createSim(configJson: string, seed: number): Promise<{ instance: 
     const instance = new pkg.GameSim(cfg, seed);
     return { instance, backend: 'wasm' };
   } catch (err) {
-    console.warn('[sim.worker] wasm unavailable, using mock:', err);
+    console.warn('[sim.worker] wasm unavailable or rejected config, using mock:', err);
     const cfg = configJson || MockGameSim.default_config();
     const instance = new MockGameSim(cfg, seed);
     return { instance, backend: 'mock' };
@@ -92,6 +103,15 @@ workerSelf.onmessage = async (ev: MessageEvent<WorkerInMessage>) => {
   const msg = ev.data;
   try {
     switch (msg.type) {
+      case 'get_default_config': {
+        const res = await getDefaultConfig();
+        workerSelf.postMessage({
+          type: 'default_config',
+          configJson: res.configJson,
+          backend: res.backend,
+        });
+        break;
+      }
       case 'init': {
         terrainResolution = msg.terrainRes ?? 96;
         const seed = msg.seed ?? 1337;

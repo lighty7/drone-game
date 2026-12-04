@@ -60,6 +60,20 @@ export interface RatesConfig {
   expo: number;
 }
 
+export type HintTier = 'off' | 'circle' | 'circle_line';
+
+export const HINT_TIER_LABELS: Record<HintTier, string> = {
+  off: 'OFF (1.5x)',
+  circle: 'CIRCLE (1.0x)',
+  circle_line: 'CIRCLE + LINE (0.8x)',
+};
+
+export const HINT_MULTIPLIERS: Record<HintTier, number> = {
+  off: 1.5,
+  circle: 1.0,
+  circle_line: 0.8,
+};
+
 export interface AppSettings {
   cameraUptiltDeg: number;
   fovDeg: number;
@@ -68,6 +82,9 @@ export interface AppSettings {
   expo: number;
   mode: FlightMode;
   gamepadCenterHover: boolean;
+  hintTier: HintTier;
+  audioMuted: boolean;
+  minimapRotating: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -78,21 +95,29 @@ export const DEFAULT_SETTINGS: AppSettings = {
   expo: 0.25,
   mode: 0,
   gamepadCenterHover: true,
+  hintTier: 'circle',
+  audioMuted: false,
+  minimapRotating: false,
 };
 
 /**
- * Optional fuzzy delivery target zone hook for the minimap (no exact pin).
+ * Fuzzy delivery target zone hook for the minimap and map view.
  */
 export interface TargetZone {
   x: number;
   y: number;
   radiusM: number;
   label?: string;
+  showCircle: boolean;
+  showExactLine: boolean;
+  exactPadX?: number;
+  exactPadY?: number;
 }
 
 export type SimBackend = 'wasm' | 'mock';
 
 export type WorkerInMessage =
+  | { type: 'get_default_config' }
   | { type: 'init'; configJson?: string; seed?: number; terrainRes?: number }
   | { type: 'input'; throttle: number; roll: number; pitch: number; yaw: number }
   | { type: 'mode'; mode: FlightMode }
@@ -103,6 +128,11 @@ export type WorkerInMessage =
   | { type: 'apply_upgrades'; json: string };
 
 export type WorkerOutMessage =
+  | {
+      type: 'default_config';
+      configJson: string;
+      backend: SimBackend;
+    }
   | {
       type: 'ready';
       backend: SimBackend;

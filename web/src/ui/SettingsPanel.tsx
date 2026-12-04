@@ -2,8 +2,10 @@ import React from 'react';
 import {
   DEFAULT_SETTINGS,
   FLIGHT_MODE_LABELS,
+  HINT_TIER_LABELS,
   type AppSettings,
   type FlightMode,
+  type HintTier,
 } from '../sim/protocol';
 
 interface SettingsPanelProps {
@@ -83,6 +85,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </button>
               ))}
             </div>
+
+            <h3 style={{ marginTop: 12 }}>NAVIGATION HINT TIER</h3>
+            <div className="mode-btn-group">
+              {(['off', 'circle', 'circle_line'] as HintTier[]).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  className={`hud-btn ${settings.hintTier === t ? 'active' : ''}`}
+                  onClick={() => update('hintTier', t)}
+                >
+                  {HINT_TIER_LABELS[t]}
+                </button>
+              ))}
+            </div>
           </section>
 
           <section className="settings-section">
@@ -139,6 +155,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 onChange={(e) => update('gamepadCenterHover', e.target.checked)}
               />
               <span>Gamepad throttle center = 0.5 hover</span>
+            </label>
+
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={settings.minimapRotating}
+                onChange={(e) => update('minimapRotating', e.target.checked)}
+              />
+              <span>Rotating minimap (heading-up)</span>
+            </label>
+
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={settings.audioMuted}
+                onChange={(e) => update('audioMuted', e.target.checked)}
+              />
+              <span>Mute proximity ping audio</span>
             </label>
           </section>
         </div>

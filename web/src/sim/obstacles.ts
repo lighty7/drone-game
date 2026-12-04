@@ -24,9 +24,18 @@ export interface BoxObstacle {
   yaw: number;
 }
 
+export interface RockObstacle {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  height: number;
+}
+
 export interface ParsedObstacles {
   trees: TreeObstacle[];
   boxes: BoxObstacle[];
+  rocks: RockObstacle[];
 }
 
 export function parseTerrainGrid(json: string): TerrainGrid | null {
@@ -107,29 +116,46 @@ function readPos(obj: AnyRecord): { x: number; y: number; z?: number } {
 export function parseObstacles(json: string, terrain: TerrainGrid | null = null): ParsedObstacles {
   const trees: TreeObstacle[] = [];
   const boxes: BoxObstacle[] = [];
-  if (!json) return { trees, boxes };
+  const rocks: RockObstacle[] = [];
+  if (!json) return { trees, boxes, rocks };
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
   } catch {
-    return { trees, boxes };
+    return { trees, boxes, rocks };
   }
 
-  const pushEntry = (raw: unknown, forcedKind?: 'tree' | 'box') => {
+  const pushEntry = (raw: unknown, forcedKind?: 'tree' | 'box' | 'rock') => {
     if (!raw || typeof raw !== 'object') return;
     const obj = raw as AnyRecord;
-    const rawKind = String(obj.type ?? obj.kind ?? obj.shape ?? forcedKind ?? '').toLowerCase();
+    const rawKind = String(obj.kind ?? obj.type ?? obj.shape ?? forcedKind ?? '').toLowerCase();
     const pos = readPos(obj);
-    const groundZ = pos.z ?? sampleTerrainHeight(terrain, pos.x, pos.y);
+    const baseZ = typeof obj.base_z === 'number' && Number.isFinite(obj.base_z) ? obj.base_z : undefined;
+    const groundZ = baseZ ?? pos.z ?? sampleTerrainHeight(terrain, pos.x, pos.y);
 
+    const isRock = rawKind === 'cylinder' || rawKind === 'rock';
+    if (isRock) {
+      const radius = num(obj.radius ?? obj.r, 2.2);
+      const height = num(obj.height ?? obj.h ?? obj.sz, 3.0);
+      rocks.push({
+        x: pos.x,
+        y: pos.y,
+        z: groundZ,
+        radius,
+        height,
+      });
+      return;
+    }
+
+    const isBoxKind = rawKind === 'box' || rawKind === 'building';
     const isTree =
-      rawKind === 'tree' ||
-      rawKind === 'cylinder' ||
+      !isBoxKind &&
+      (rawKind === 'tree' ||
       rawKind === 'cone' ||
       'trunk_radius' in obj ||
       'canopy_radius' in obj ||
-      ('radius' in obj && !('sx' in obj || 'size' in obj || 'half_extents' in obj));
+      ('radius' in obj && !('sx' in obj || 'size' in obj || 'half_extents' in obj || 'hx' in obj)));
 
     if (isTree) {
       const height = num(obj.height ?? obj.h ?? obj.sz, 10);
@@ -155,12 +181,20 @@ export function parseObstacles(json: string, terrain: TerrainGrid | null = null)
       ? num(sizeArr[0], 6)
       : halfArr
         ? num(halfArr[0], 3) * 2
-        : num(obj.sx ?? obj.width ?? obj.w ?? obj.dx, 6);
+        : typeof obj.half_x === 'number'
+          ? num(obj.half_x, 3) * 2
+          : typeof obj.hx === 'number'
+            ? num(obj.hx, 3) * 2
+            : num(obj.sx ?? obj.width ?? obj.w ?? obj.dx, 6);
     const sy = sizeArr
       ? num(sizeArr[1], 6)
       : halfArr
         ? num(halfArr[1], 3) * 2
-        : num(obj.sy ?? obj.depth ?? obj.d ?? obj.dy, 6);
+        : typeof obj.half_y === 'number'
+          ? num(obj.half_y, 3) * 2
+          : typeof obj.hy === 'number'
+            ? num(obj.hy, 3) * 2
+            : num(obj.sy ?? obj.depth ?? obj.d ?? obj.dy, 6);
     const sz = sizeArr
       ? num(sizeArr[2], 6)
       : halfArr
@@ -168,8 +202,7 @@ export function parseObstacles(json: string, terrain: TerrainGrid | null = null)
         : num(obj.sz ?? obj.height ?? obj.h ?? obj.dz, 6);
     const yaw = num(obj.yaw ?? obj.rot_z ?? obj.angle, 0);
 
-    // If z wasn't supplied, place box base at terrain height; if z is center, caller may supply it.
-    const zBase = pos.z !== undefined ? pos.z : groundZ;
+    const zBase = baseZ !== undefined ? baseZ : pos.z !== undefined ? pos.z : groundZ;
     boxes.push({
       x: pos.x,
       y: pos.y,
@@ -200,7 +233,10 @@ export function parseObstacles(json: string, terrain: TerrainGrid | null = null)
     if (Array.isArray(rec.buildings)) {
       for (const item of rec.buildings) pushEntry(item, 'box');
     }
+    if (Array.isArray(rec.rocks)) {
+      for (const item of rec.rocks) pushEntry(item, 'rock');
+    }
   }
 
-  return { trees, boxes };
+  return { trees, boxes, rocks };
 }

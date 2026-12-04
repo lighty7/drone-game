@@ -1,7 +1,8 @@
 import { STATE_IDX, STATE_LEN } from '../sim/protocol';
-import type { BoxObstacle, TreeObstacle } from '../sim/obstacles';
+import type { BoxObstacle, RockObstacle, TreeObstacle } from '../sim/obstacles';
+import type { ForestPatch, TerrainFeature } from '../game/world';
 
-const WORLD_SIZE_M = 1000;
+const DEFAULT_WORLD_SIZE_M = 1000;
 const GRAVITY = 9.81;
 
 function mulberry32(seed: number): () => number {
@@ -17,6 +18,21 @@ function mulberry32(seed: number): () => number {
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+interface ParsedFeature {
+  kind: 'flat' | 'pit';
+  x: number;
+  y: number;
+  radius: number;
+  blend: number;
+  depth: number;
+  targetHeight?: number;
 }
 
 /**
@@ -74,8 +90,14 @@ export class MockGameSim {
   private lastImpactSpeed = 0;
 
   // World data
+  private worldSizeM = DEFAULT_WORLD_SIZE_M;
+  private terrainMaxHeightM = 22;
+  private startX = 0;
+  private startY = 0;
   private trees: TreeObstacle[] = [];
   private boxes: BoxObstacle[] = [];
+  private rocks: RockObstacle[] = [];
+  private features: ParsedFeature[] = [];
   private terrainPhaseA = 0;
   private terrainPhaseB = 0;
 
@@ -86,9 +108,20 @@ export class MockGameSim {
 
   static default_config(): string {
     return JSON.stringify({
-      world_size_m: WORLD_SIZE_M,
-      mass_kg: 1.15,
-      capacity_wh: 55,
+      world: {
+        size_m: DEFAULT_WORLD_SIZE_M,
+        terrain_max_height_m: 22,
+        terrain: { features: [] },
+        forest: { seed: 1, patches: [] },
+        obstacles: [],
+      },
+      drone: {
+        mass: 1.15,
+        battery: { capacity_wh: 55 },
+      },
+      mission: {
+        start_xy: [0, 0],
+      },
     });
   }
 
@@ -102,11 +135,13 @@ export class MockGameSim {
     this.terrainPhaseA = rng() * Math.PI * 2;
     this.terrainPhaseB = rng() * Math.PI * 2;
 
+    this.parseConfig(rng);
+
     this.stepCount = 0;
     this.t = 0;
-    this.x = 0;
-    this.y = 0;
-    this.z = this.sampleHeight(0, 0) + 0.22;
+    this.x = this.startX;
+    this.y = this.startY;
+    this.z = this.sampleHeight(this.startX, this.startY) + 0.22;
     // Start facing North (+Y) so heading = 000° at launch
     const halfYaw = Math.PI * 0.25; // +90 deg around Z turns +X to +Y
     this.qw = Math.cos(halfYaw);
@@ -128,27 +163,202 @@ export class MockGameSim {
     this.grounded = 1;
     this.lastImpactSpeed = 0;
     this.inputsLog = [];
-
-    this.generateObstacles(rng);
   }
 
-  private sampleHeight(x: number, y: number): number {
+  private sampleBaseHeight(x: number, y: number): number {
+    if (this.terrainMaxHeightM <= 0) return 0;
+    const scale = this.terrainMaxHeightM / 28;
     const r = Math.hypot(x, y);
-    // Keep a level 22m launch pad at origin
     const padBlend = clamp((r - 16) / 28, 0, 1);
     const h =
-      Math.sin(x * 0.011 + this.terrainPhaseA) * 9.5 +
-      Math.cos(y * 0.013 + this.terrainPhaseB) * 8.5 +
-      Math.sin((x + y) * 0.027) * 4.2 +
-      Math.cos((x - y) * 0.0065) * 14.0;
+      (Math.sin(x * 0.011 + this.terrainPhaseA) * 8.5 +
+        Math.cos(y * 0.013 + this.terrainPhaseB) * 7.8 +
+        Math.sin((x + y) * 0.024) * 3.8 +
+        Math.cos((x - y) * 0.0068) * 11.5) *
+      scale;
     return h * padBlend;
   }
 
-  private generateObstacles(rng: () => number): void {
+  private sampleHeight(x: number, y: number): number {
+    let h = this.sampleBaseHeight(x, y);
+    for (let i = 0; i < this.features.length; i++) {
+      const f = this.features[i];
+      const d = Math.hypot(x - f.x, y - f.y);
+      if (d >= f.radius + f.blend) continue;
+      const w = 1 - smoothstep(f.radius, f.radius + f.blend, d);
+      if (f.kind === 'flat') {
+        const target = f.targetHeight ?? this.sampleBaseHeight(f.x, f.y);
+        h = h + (target - h) * w;
+      } else {
+        h -= f.depth * w;
+      }
+    }
+    return h;
+  }
+
+  private parseConfig(rng: () => number): void {
     this.trees = [];
     this.boxes = [];
+    this.rocks = [];
+    this.features = [];
+    this.worldSizeM = DEFAULT_WORLD_SIZE_M;
+    this.terrainMaxHeightM = 22;
+    this.startX = 0;
+    this.startY = 0;
+    this.baseMassKg = 1.15;
+    this.capacityWh = 55;
+    this.payloadMassKg = 0;
 
-    // Generate buildings / delivery crates
+    if (!this.configJson) {
+      this.generateFallbackObstacles(rng);
+      return;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(this.configJson) as Record<string, unknown>;
+    } catch {
+      this.generateFallbackObstacles(rng);
+      return;
+    }
+
+    const drone = parsed.drone as Record<string, unknown> | undefined;
+    if (drone) {
+      if (typeof drone.mass === 'number') this.baseMassKg = Math.max(0.3, drone.mass);
+      const bat = drone.battery as Record<string, unknown> | undefined;
+      if (bat && typeof bat.capacity_wh === 'number') {
+        this.capacityWh = Math.max(5, bat.capacity_wh);
+      }
+    }
+
+    const mission = parsed.mission as Record<string, unknown> | undefined;
+    if (mission && Array.isArray(mission.start_xy)) {
+      this.startX = Number(mission.start_xy[0]) || 0;
+      this.startY = Number(mission.start_xy[1]) || 0;
+    }
+
+    const world = parsed.world as Record<string, unknown> | undefined;
+    if (!world) {
+      this.generateFallbackObstacles(rng);
+      return;
+    }
+
+    if (typeof world.size_m === 'number' && world.size_m > 100) {
+      this.worldSizeM = world.size_m;
+    }
+    if (typeof world.terrain_max_height_m === 'number') {
+      this.terrainMaxHeightM = Math.max(0, world.terrain_max_height_m);
+    }
+
+    const terrain = world.terrain as Record<string, unknown> | undefined;
+    if (terrain && Array.isArray(terrain.features)) {
+      for (const raw of terrain.features as TerrainFeature[]) {
+        if (!raw || typeof raw !== 'object') continue;
+        const fRec = raw as unknown as Record<string, unknown>;
+        const kind = fRec.kind === 'pit' ? 'pit' : 'flat';
+        const fx = Number(fRec.x) || 0;
+        const fy = Number(fRec.y) || 0;
+        const radius = Math.max(2, Number(fRec.radius) || 15);
+        const blend = Math.max(2, Number(fRec.blend) || 12);
+        const depth = Math.max(0, Number(fRec.depth) || 10);
+        const targetHeight =
+          typeof fRec.height === 'number' ? fRec.height : this.sampleBaseHeight(fx, fy);
+        this.features.push({ kind, x: fx, y: fy, radius, blend, depth, targetHeight });
+      }
+    }
+
+    let hasConfigObstacles = false;
+    if (Array.isArray(world.obstacles) && world.obstacles.length > 0) {
+      hasConfigObstacles = true;
+      for (const raw of world.obstacles as Array<Record<string, unknown>>) {
+        if (!raw || typeof raw !== 'object') continue;
+        const kind = String(raw.kind ?? '').toLowerCase();
+        const x = Number(raw.x) || 0;
+        const y = Number(raw.y) || 0;
+        const z = this.sampleHeight(x, y);
+        const h = Math.max(0.5, Number(raw.height) || 8);
+
+        if (kind === 'cylinder' || kind === 'rock') {
+          const radius = Math.max(0.5, Number(raw.radius) || 2.2);
+          this.rocks.push({ x, y, z, radius, height: h });
+        } else if (kind === 'tree') {
+          const canopyRadius = Math.max(0.6, Number(raw.radius) || 2.4);
+          const trunkRadius = Math.max(0.22, canopyRadius * 0.14);
+          const trunkHeight = h * 0.34;
+          const canopyHeight = Math.max(1.5, h - trunkHeight * 0.6);
+          this.trees.push({
+            x,
+            y,
+            z,
+            trunkRadius,
+            trunkHeight,
+            canopyRadius,
+            canopyHeight,
+          });
+        } else {
+          const sx = Math.max(1, Number(raw.sx ?? raw.width) || 8);
+          const sy = Math.max(1, Number(raw.sy ?? raw.depth) || 8);
+          const yaw = Number(raw.yaw) || 0;
+          this.boxes.push({ x, y, z, sx, sy, sz: h, yaw });
+        }
+      }
+    }
+
+    const forest = world.forest as Record<string, unknown> | undefined;
+    if (forest && Array.isArray(forest.patches) && forest.patches.length > 0) {
+      hasConfigObstacles = true;
+      const fRng = mulberry32((Number(forest.seed) || this.seed || 1) + 7919);
+      for (const patch of forest.patches as ForestPatch[]) {
+        const px = Number(patch.x) || 0;
+        const py = Number(patch.y) || 0;
+        const pRad = Math.max(8, Number(patch.radius) || 40);
+        const count = Math.max(1, Number(patch.count) || 24);
+        const minR = Number(patch.min_radius) || 2.0;
+        const maxR = Number(patch.max_radius) || 3.6;
+        const minH = Number(patch.min_height) || 8.0;
+        const maxH = Number(patch.max_height) || 17.0;
+
+        let placed = 0;
+        let tries = 0;
+        while (placed < count && tries < count * 8) {
+          tries++;
+          const rr = Math.sqrt(fRng()) * pRad;
+          const aa = fRng() * Math.PI * 2;
+          const tx = px + Math.cos(aa) * rr;
+          const ty = py + Math.sin(aa) * rr;
+
+          // Keep clear of all flat/pit terrain features
+          const insideFeature = this.features.some(
+            (f) => Math.hypot(tx - f.x, ty - f.y) < f.radius + 6,
+          );
+          if (insideFeature) continue;
+
+          const canopyRadius = minR + fRng() * (maxR - minR);
+          const height = minH + fRng() * (maxH - minH);
+          const trunkRadius = Math.max(0.22, canopyRadius * 0.14);
+          const trunkHeight = height * 0.34;
+          const canopyHeight = Math.max(1.5, height - trunkHeight * 0.6);
+          const tz = this.sampleHeight(tx, ty);
+          this.trees.push({
+            x: tx,
+            y: ty,
+            z: tz,
+            trunkRadius,
+            trunkHeight,
+            canopyRadius,
+            canopyHeight,
+          });
+          placed++;
+        }
+      }
+    }
+
+    if (!hasConfigObstacles) {
+      this.generateFallbackObstacles(rng);
+    }
+  }
+
+  private generateFallbackObstacles(rng: () => number): void {
     const boxCount = 34;
     for (let i = 0; i < boxCount; i++) {
       const dist = 42 + rng() * 390;
@@ -159,18 +369,9 @@ export class MockGameSim {
       const sy = 5 + rng() * 14;
       const sz = 4 + rng() * 18;
       const z = this.sampleHeight(x, y);
-      this.boxes.push({
-        x,
-        y,
-        z,
-        sx,
-        sy,
-        sz,
-        yaw: rng() * Math.PI,
-      });
+      this.boxes.push({ x, y, z, sx, sy, sz, yaw: rng() * Math.PI });
     }
 
-    // Generate forest patches (trees)
     const treeCount = 180;
     for (let i = 0; i < treeCount; i++) {
       const dist = 28 + rng() * 430;
@@ -183,15 +384,7 @@ export class MockGameSim {
       const trunkHeight = height * 0.35;
       const canopyHeight = height * 0.72;
       const z = this.sampleHeight(x, y);
-      this.trees.push({
-        x,
-        y,
-        z,
-        trunkRadius,
-        trunkHeight,
-        canopyRadius,
-        canopyHeight,
-      });
+      this.trees.push({ x, y, z, trunkRadius, trunkHeight, canopyRadius, canopyHeight });
     }
   }
 
@@ -413,8 +606,8 @@ export class MockGameSim {
       this.vy += ay * dt;
       this.vz += az * dt;
 
-      this.x = clamp(this.x + this.vx * dt, -WORLD_SIZE_M * 0.5, WORLD_SIZE_M * 0.5);
-      this.y = clamp(this.y + this.vy * dt, -WORLD_SIZE_M * 0.5, WORLD_SIZE_M * 0.5);
+      this.x = clamp(this.x + this.vx * dt, -this.worldSizeM * 0.5, this.worldSizeM * 0.5);
+      this.y = clamp(this.y + this.vy * dt, -this.worldSizeM * 0.5, this.worldSizeM * 0.5);
       this.z += this.vz * dt;
 
       // Battery discharge
@@ -491,6 +684,41 @@ export class MockGameSim {
       }
     }
 
+    for (let i = 0; i < this.rocks.length; i++) {
+      const rk = this.rocks[i];
+      const top = rk.z + rk.height;
+      if (this.z < rk.z - 0.5 || this.z > top + 0.2) continue;
+      const d = Math.hypot(this.x - rk.x, this.y - rk.y);
+      if (d < rk.radius + droneR) {
+        if (this.z >= top - 0.4 && this.vz <= 0) {
+          const impact = Math.abs(this.vz);
+          if (impact > 1.0) this.lastImpactSpeed = impact;
+          if (impact > 2.5) {
+            this.damagePct = clamp(this.damagePct + (impact - 2.5) * 12, 0, 100);
+            if (impact >= 8 || this.damagePct >= 100) this.crashed = 1;
+          }
+          this.z = top;
+          this.vz = 0;
+          this.vx *= 0.85;
+          this.vy *= 0.85;
+          this.grounded = 1;
+        } else {
+          const speed = Math.hypot(this.vx, this.vy, this.vz);
+          if (speed > 1.0) this.lastImpactSpeed = speed;
+          if (speed > 0.5) {
+            this.damagePct = clamp(this.damagePct + (speed - 0.5) * 15, 0, 100);
+            if (this.damagePct >= 100 || speed >= 3.0) this.crashed = 1;
+          }
+          const inv = d > 0.001 ? 1 / d : 1;
+          const push = rk.radius + droneR - d;
+          this.x += (this.x - rk.x) * inv * push;
+          this.y += (this.y - rk.y) * inv * push;
+          this.vx *= -0.2;
+          this.vy *= -0.2;
+        }
+      }
+    }
+
     for (let i = 0; i < this.trees.length; i++) {
       const tr = this.trees[i];
       const relZ = this.z - tr.z;
@@ -531,6 +759,12 @@ export class MockGameSim {
       const d = Math.hypot(this.x - b.x, this.y - b.y) - Math.max(b.sx, b.sy) * 0.5;
       if (d < best) best = d;
     }
+    for (let i = 0; i < this.rocks.length; i++) {
+      const rk = this.rocks[i];
+      if (this.z > rk.z + rk.height + 2) continue;
+      const d = Math.hypot(this.x - rk.x, this.y - rk.y) - rk.radius;
+      if (d < best) best = d;
+    }
     return Math.max(0, best);
   }
 
@@ -568,25 +802,59 @@ export class MockGameSim {
   }
 
   obstacles_json(): string {
-    return JSON.stringify({
-      trees: this.trees,
-      boxes: this.boxes,
-    });
+    const items: Array<Record<string, unknown>> = [];
+    for (const b of this.boxes) {
+      items.push({
+        kind: 'box',
+        x: b.x,
+        y: b.y,
+        sx: b.sx,
+        sy: b.sy,
+        height: b.sz,
+        yaw: b.yaw,
+        base_z: b.z,
+      });
+    }
+    for (const r of this.rocks) {
+      items.push({
+        kind: 'cylinder',
+        x: r.x,
+        y: r.y,
+        radius: r.radius,
+        height: r.height,
+        base_z: r.z,
+      });
+    }
+    for (const tr of this.trees) {
+      items.push({
+        kind: 'tree',
+        x: tr.x,
+        y: tr.y,
+        radius: tr.canopyRadius,
+        height: tr.trunkHeight + tr.canopyHeight * 0.6,
+        trunk_radius: tr.trunkRadius,
+        trunk_height: tr.trunkHeight,
+        canopy_radius: tr.canopyRadius,
+        canopy_height: tr.canopyHeight,
+        base_z: tr.z,
+      });
+    }
+    return JSON.stringify(items);
   }
 
   terrain_grid_json(n: number): string {
     const res = Math.max(8, Math.min(256, n | 0));
     const heights = new Array<number>(res * res);
-    const half = WORLD_SIZE_M * 0.5;
+    const half = this.worldSizeM * 0.5;
     for (let row = 0; row < res; row++) {
-      const y = -half + (row / (res - 1)) * WORLD_SIZE_M;
+      const y = -half + (row / (res - 1)) * this.worldSizeM;
       for (let col = 0; col < res; col++) {
-        const x = -half + (col / (res - 1)) * WORLD_SIZE_M;
+        const x = -half + (col / (res - 1)) * this.worldSizeM;
         heights[row * res + col] = this.sampleHeight(x, y);
       }
     }
     return JSON.stringify({
-      size_m: WORLD_SIZE_M,
+      size_m: this.worldSizeM,
       n: res,
       heights,
     });

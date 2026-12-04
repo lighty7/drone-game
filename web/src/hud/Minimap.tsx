@@ -1,6 +1,12 @@
 import React, { useEffect, useRef } from 'react';
-import { parseObstacles, parseTerrainGrid, type ParsedObstacles, type TerrainGrid } from '../sim/obstacles';
+import {
+  parseObstacles,
+  parseTerrainGrid,
+  type ParsedObstacles,
+  type TerrainGrid,
+} from '../sim/obstacles';
 import type { TargetZone } from '../sim/protocol';
+import type { WorldMeta } from '../game/world';
 
 interface MinimapProps {
   x: number;
@@ -9,7 +15,11 @@ interface MinimapProps {
   terrainJson: string;
   obstaclesJson: string;
   worldVersion: number;
+  fogResetKey: number;
+  lake: WorldMeta['lake'] | null;
   targetZone: TargetZone | null;
+  rotating: boolean;
+  onToggleRotate: () => void;
 }
 
 const SIZE_PX = 184;
@@ -22,7 +32,11 @@ export const Minimap: React.FC<MinimapProps> = ({
   terrainJson,
   obstaclesJson,
   worldVersion,
+  fogResetKey,
+  lake,
   targetZone,
+  rotating,
+  onToggleRotate,
 }) => {
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -31,7 +45,7 @@ export const Minimap: React.FC<MinimapProps> = ({
   const worldSizeRef = useRef<number>(1000);
   const lastRevealRef = useRef<[number, number] | null>(null);
 
-  // Rebuild static terrain/obstacles layer and reset fog-of-war when world changes
+  // Rebuild static terrain/obstacles/water layer when world changes
   useEffect(() => {
     const grid: TerrainGrid | null = parseTerrainGrid(terrainJson);
     const worldSize = grid?.size_m ?? 1000;
@@ -46,7 +60,6 @@ export const Minimap: React.FC<MinimapProps> = ({
       bctx.fillStyle = '#182128';
       bctx.fillRect(0, 0, SIZE_PX, SIZE_PX);
 
-      // Terrain elevation shading
       if (grid) {
         const img = bctx.createImageData(SIZE_PX, SIZE_PX);
         for (let py = 0; py < SIZE_PX; py++) {
@@ -65,6 +78,21 @@ export const Minimap: React.FC<MinimapProps> = ({
         bctx.putImageData(img, 0, 0);
       }
 
+      const toPx = (wx: number, wy: number): [number, number] => [
+        ((wx + worldSize * 0.5) / worldSize) * SIZE_PX,
+        ((worldSize * 0.5 - wy) / worldSize) * SIZE_PX,
+      ];
+
+      // Lake water tint
+      if (lake) {
+        const [lx, ly] = toPx(lake.x, lake.y);
+        const lr = Math.max(4, ((lake.radius + 6) / worldSize) * SIZE_PX);
+        bctx.fillStyle = 'rgba(28, 108, 142, 0.85)';
+        bctx.beginPath();
+        bctx.arc(lx, ly, lr, 0, Math.PI * 2);
+        bctx.fill();
+      }
+
       // Subtle 100m grid
       bctx.strokeStyle = 'rgba(180, 200, 215, 0.08)';
       bctx.lineWidth = 1;
@@ -80,23 +108,28 @@ export const Minimap: React.FC<MinimapProps> = ({
         bctx.stroke();
       }
 
-      const toPx = (wx: number, wy: number): [number, number] => [
-        ((wx + worldSize * 0.5) / worldSize) * SIZE_PX,
-        ((worldSize * 0.5 - wy) / worldSize) * SIZE_PX,
-      ];
-
       // Trees
       bctx.fillStyle = 'rgba(84, 152, 92, 0.75)';
       for (const tr of obstacles.trees) {
         const [px, py] = toPx(tr.x, tr.y);
-        const r = Math.max(1.4, (tr.canopyRadius / worldSize) * SIZE_PX);
+        const r = Math.max(1.3, (tr.canopyRadius / worldSize) * SIZE_PX);
+        bctx.beginPath();
+        bctx.arc(px, py, r, 0, Math.PI * 2);
+        bctx.fill();
+      }
+
+      // Rocks
+      bctx.fillStyle = 'rgba(130, 138, 146, 0.85)';
+      for (const rk of obstacles.rocks) {
+        const [px, py] = toPx(rk.x, rk.y);
+        const r = Math.max(1.4, (rk.radius / worldSize) * SIZE_PX);
         bctx.beginPath();
         bctx.arc(px, py, r, 0, Math.PI * 2);
         bctx.fill();
       }
 
       // Boxes / buildings
-      bctx.fillStyle = 'rgba(175, 190, 204, 0.85)';
+      bctx.fillStyle = 'rgba(175, 190, 204, 0.88)';
       for (const b of obstacles.boxes) {
         const [px, py] = toPx(b.x, b.y);
         const w = Math.max(2, (b.sx / worldSize) * SIZE_PX);
@@ -117,8 +150,10 @@ export const Minimap: React.FC<MinimapProps> = ({
       bctx.stroke();
     }
     baseCanvasRef.current = base;
+  }, [terrainJson, obstaclesJson, worldVersion, lake]);
 
-    // Reset fog-of-war canvas
+  // Reset fog-of-war on new world or contract start
+  useEffect(() => {
     const fog = document.createElement('canvas');
     fog.width = SIZE_PX;
     fog.height = SIZE_PX;
@@ -130,7 +165,7 @@ export const Minimap: React.FC<MinimapProps> = ({
     fogCanvasRef.current = fog;
     trailRef.current = [];
     lastRevealRef.current = null;
-  }, [terrainJson, obstaclesJson, worldVersion]);
+  }, [worldVersion, fogResetKey]);
 
   // Update reveal trail and composite minimap frame
   useEffect(() => {
@@ -173,12 +208,25 @@ export const Minimap: React.FC<MinimapProps> = ({
     if (!ctx) return;
 
     ctx.clearRect(0, 0, SIZE_PX, SIZE_PX);
+    ctx.fillStyle = '#0b0f14';
+    ctx.fillRect(0, 0, SIZE_PX, SIZE_PX);
+
+    const center = SIZE_PX * 0.5;
+    const rotRad = rotating ? (-headingDeg * Math.PI) / 180 : 0;
+
+    ctx.save();
+    if (rotating) {
+      ctx.translate(center, center);
+      ctx.rotate(rotRad);
+      ctx.translate(-center, -center);
+    }
+
     ctx.drawImage(base, 0, 0);
 
     // Draw breadcrumb trail
     const trail = trailRef.current;
     if (trail.length > 1) {
-      ctx.strokeStyle = 'rgba(127, 216, 190, 0.55)';
+      ctx.strokeStyle = 'rgba(127, 216, 190, 0.58)';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(trail[0][0], trail[0][1]);
@@ -191,32 +239,52 @@ export const Minimap: React.FC<MinimapProps> = ({
     // Apply fog-of-war veil over unexplored map
     ctx.drawImage(fog, 0, 0);
 
-    // Fuzzy delivery target circle hook (no exact center pin)
-    if (targetZone) {
+    // Pulsing fuzzy search circle (when hint tier allows)
+    if (targetZone && targetZone.showCircle) {
       const tx = ((targetZone.x + half) / worldSize) * SIZE_PX;
       const ty = ((half - targetZone.y) / worldSize) * SIZE_PX;
       const tr = Math.max(6, (targetZone.radiusM / worldSize) * SIZE_PX);
+      const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.0055);
+      const pulseR = tr * (0.94 + 0.08 * pulse);
 
       ctx.save();
-      ctx.fillStyle = 'rgba(240, 165, 0, 0.12)';
-      ctx.strokeStyle = 'rgba(240, 165, 0, 0.85)';
+      ctx.fillStyle = `rgba(240, 165, 0, ${(0.09 + 0.09 * pulse).toFixed(3)})`;
+      ctx.strokeStyle = `rgba(240, 165, 0, ${(0.65 + 0.3 * pulse).toFixed(3)})`;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      ctx.arc(tx, ty, tr, 0, Math.PI * 2);
+      ctx.arc(tx, ty, pulseR, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      if (targetZone.label) {
-        ctx.setLineDash([]);
-        ctx.fillStyle = '#f0a500';
-        ctx.font = '10px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(targetZone.label, tx, ty - tr - 4);
-      }
       ctx.restore();
     }
 
-    // Player heading arrow
+    // Exact bearing line (ONLY in Circle + Exact Line hint tier)
+    if (
+      targetZone &&
+      targetZone.showExactLine &&
+      targetZone.exactPadX !== undefined &&
+      targetZone.exactPadY !== undefined
+    ) {
+      const ex = ((targetZone.exactPadX + half) / worldSize) * SIZE_PX;
+      const ey = ((half - targetZone.exactPadY) / worldSize) * SIZE_PX;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(103, 194, 176, 0.9)';
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeStyle = '#67c2b0';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 3.2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Player heading arrow (rotates with heading in N-UP, points straight up in ROT)
     ctx.save();
     ctx.translate(px, py);
     ctx.rotate((headingDeg * Math.PI) / 180);
@@ -232,17 +300,39 @@ export const Minimap: React.FC<MinimapProps> = ({
     ctx.fill();
     ctx.stroke();
     ctx.restore();
-  }, [x, y, headingDeg, targetZone]);
+
+    ctx.restore();
+
+    // North indicator on rim
+    const nAng = rotRad;
+    const nx = center + Math.sin(nAng) * (center - 10);
+    const ny = center - Math.cos(nAng) * (center - 10);
+    ctx.save();
+    ctx.fillStyle = '#f0a500';
+    ctx.font = 'bold 10px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('N', nx, ny);
+    ctx.restore();
+  }, [x, y, headingDeg, targetZone, rotating]);
 
   return (
     <div className="hud-minimap">
       <div className="hud-minimap-hdr">
-        <span>MAP N-UP</span>
-        <span>{Math.round(x)}, {Math.round(y)}m</span>
+        <button
+          type="button"
+          className="hud-minimap-toggle"
+          onClick={onToggleRotate}
+          title="Toggle North-Up / Rotating minimap"
+        >
+          {rotating ? 'MAP ROT' : 'MAP N-UP'}
+        </button>
+        <span>
+          {Math.round(x)}, {Math.round(y)}m
+        </span>
       </div>
       <div className="hud-minimap-body">
         <canvas ref={displayCanvasRef} width={SIZE_PX} height={SIZE_PX} />
-        <span className="hud-minimap-n">N</span>
       </div>
     </div>
   );

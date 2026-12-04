@@ -2,11 +2,19 @@ import React from 'react';
 import {
   CAMERA_MODE_LABELS,
   FLIGHT_MODE_LABELS,
+  HINT_TIER_LABELS,
   type CameraMode,
   type FlightMode,
+  type HintTier,
   type SimBackend,
   type TargetZone,
 } from '../sim/protocol';
+import {
+  PAD_HOLD_REQUIRED_S,
+  formatDistanceBand,
+  type GamePhase,
+} from '../game/contracts';
+import type { WorldMeta } from '../game/world';
 import { AttitudeHorizon } from './AttitudeHorizon';
 import { CompassStrip } from './CompassStrip';
 import { Minimap } from './Minimap';
@@ -29,38 +37,81 @@ export interface TelemetryView {
   grounded: boolean;
   nearestObstacleM: number;
   throttle: number;
+  lastImpactSpeed: number;
+}
+
+export interface MissionHudView {
+  phase: GamePhase;
+  objectiveText: string;
+  landmarkHint: string;
+  distanceToPadM: number | null;
+  remainingSec: number | null;
+  payloadMassKg: number;
+  payloadLoaded: boolean;
+  holdSec: number;
+  targetBearingDeg: number | null;
+  targetExactBearing: boolean;
 }
 
 interface HudOverlayProps {
   telemetry: TelemetryView;
+  mission: MissionHudView;
   mode: FlightMode;
   cameraMode: CameraMode;
   backend: SimBackend;
   inputSource: 'keyboard' | 'gamepad';
+  hintTier: HintTier;
+  audioMuted: boolean;
+  minimapRotating: boolean;
   terrainJson: string;
   obstaclesJson: string;
   worldVersion: number;
+  fogResetKey: number;
+  lake: WorldMeta['lake'] | null;
   targetZone: TargetZone | null;
   onOpenSettings: () => void;
+  onOpenBoard: () => void;
+  onToggleAudioMute: () => void;
+  onToggleMinimapRotate: () => void;
   onReset: () => void;
+}
+
+function formatTimer(sec: number): string {
+  const s = Math.max(0, Math.ceil(sec));
+  const mm = Math.floor(s / 60);
+  const ss = s % 60;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
 }
 
 export const HudOverlay: React.FC<HudOverlayProps> = ({
   telemetry,
+  mission,
   mode,
   cameraMode,
   backend,
   inputSource,
+  hintTier,
+  audioMuted,
+  minimapRotating,
   terrainJson,
   obstaclesJson,
   worldVersion,
+  fogResetKey,
+  lake,
   targetZone,
   onOpenSettings,
+  onOpenBoard,
+  onToggleAudioMute,
+  onToggleMinimapRotate,
   onReset,
 }) => {
   const lowBattery = telemetry.batteryPct <= 20;
   const critBattery = telemetry.batteryPct <= 10;
   const speedKmh = telemetry.speedMs * 3.6;
+  const lowTime = mission.remainingSec !== null && mission.remainingSec <= 30;
+  const critTime = mission.remainingSec !== null && mission.remainingSec <= 12;
+  const holdPct = Math.min(100, (mission.holdSec / PAD_HOLD_REQUIRED_S) * 100);
+  const inFlightMission = mission.phase === 'fly_pickup' || mission.phase === 'fly_delivery';
 
   return (
     <div className="hud-root">
@@ -71,11 +122,32 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           <span className="hud-pill">{CAMERA_MODE_LABELS[cameraMode]}</span>
           <span className="hud-pill muted">{backend.toUpperCase()}</span>
           <span className="hud-pill muted">{inputSource === 'gamepad' ? 'PAD' : 'KBD'}</span>
+          <span className="hud-pill muted">{HINT_TIER_LABELS[hintTier]}</span>
         </div>
 
-        <CompassStrip headingDeg={telemetry.headingDeg} />
+        <CompassStrip
+          headingDeg={telemetry.headingDeg}
+          targetBearingDeg={mission.targetBearingDeg}
+          targetExact={mission.targetExactBearing}
+        />
 
         <div className="hud-actions">
+          <button
+            type="button"
+            className={`hud-btn ${audioMuted ? '' : 'active'}`}
+            onClick={onToggleAudioMute}
+            title="Toggle proximity ping audio"
+          >
+            {audioMuted ? 'PING: OFF' : 'PING: ON'}
+          </button>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={onOpenBoard}
+            title="Open Contract Board"
+          >
+            CONTRACTS
+          </button>
           <button type="button" className="hud-btn" onClick={onReset} title="Reset flight (R)">
             RESET [R]
           </button>
@@ -85,6 +157,56 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         </div>
       </div>
 
+      {/* Dense Mission Strip */}
+      {inFlightMission && (
+        <div className="hud-mission-bar">
+          <div className="hud-mission-cell primary">
+            <span className="hud-label">OBJECTIVE</span>
+            <span className="hud-mission-val">{mission.objectiveText}</span>
+            {mission.landmarkHint && (
+              <span className="hud-mission-hint">HINT: {mission.landmarkHint}</span>
+            )}
+          </div>
+
+          <div className="hud-mission-cell">
+            <span className="hud-label">DISTANCE</span>
+            <span className="hud-mission-val">
+              {mission.distanceToPadM !== null ? formatDistanceBand(mission.distanceToPadM) : '--'}
+            </span>
+          </div>
+
+          <div className="hud-mission-cell">
+            <span className="hud-label">TIMER</span>
+            <span
+              className={`hud-mission-val ${critTime ? 'text-danger' : lowTime ? 'text-warn' : ''}`}
+            >
+              {mission.remainingSec !== null ? formatTimer(mission.remainingSec) : '--:--'}
+            </span>
+          </div>
+
+          <div className="hud-mission-cell">
+            <span className="hud-label">PAYLOAD</span>
+            <span className="hud-mission-val">
+              {mission.payloadLoaded
+                ? `${mission.payloadMassKg.toFixed(1)} kg (LOADED)`
+                : `0.0 / ${mission.payloadMassKg.toFixed(1)} kg`}
+            </span>
+          </div>
+
+          {mission.holdSec > 0 && (
+            <div className="hud-mission-hold">
+              <div className="hud-mission-hold-text">
+                {mission.phase === 'fly_pickup' ? 'LOADING CARGO' : 'RELEASING CARGO'}{' '}
+                {mission.holdSec.toFixed(1)}/{PAD_HOLD_REQUIRED_S.toFixed(1)}s
+              </div>
+              <div className="hud-bar-track">
+                <div className="hud-bar-fill ok" style={{ width: `${holdPct.toFixed(1)}%` }} />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Center Attitude Horizon */}
       {cameraMode === 'fpv' && <AttitudeHorizon pitchDeg={telemetry.pitchDeg} rollDeg={telemetry.rollDeg} />}
 
@@ -92,7 +214,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
       <div className="hud-warnings">
         {telemetry.crashed && (
           <div className="hud-alert danger">
-            CRASH DETECTED — PRESS [R] TO RESET
+            CRASH DETECTED - PRESS [R] TO RESET
           </div>
         )}
         {!telemetry.crashed && critBattery && (
@@ -186,7 +308,11 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           terrainJson={terrainJson}
           obstaclesJson={obstaclesJson}
           worldVersion={worldVersion}
+          fogResetKey={fogResetKey}
+          lake={lake}
           targetZone={targetZone}
+          rotating={minimapRotating}
+          onToggleRotate={onToggleMinimapRotate}
         />
       </div>
     </div>
