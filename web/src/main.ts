@@ -137,6 +137,7 @@ function loadSettings(): AppSettings {
         parsed.touchControls === 'on' || parsed.touchControls === 'off'
           ? parsed.touchControls
           : 'auto',
+      turnAssist: numOr(parsed.turnAssist, DEFAULT_SETTINGS.turnAssist, 0, 1),
     };
   } catch {
     return { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
@@ -802,6 +803,10 @@ function main(): void {
     const paused = shouldPauseSim();
     const sampled = input.sample(dt);
     const ctrl = testCtrl ? { ...sampled, ...testCtrl } : sampled;
+    if (settings.mode !== 2 && settings.turnAssist > 0) {
+      // Turn assist: banking also yaws, so roll curves the flight path like a plane.
+      ctrl.yaw = Math.max(-1, Math.min(1, ctrl.yaw + settings.turnAssist * ctrl.roll));
+    }
     lastThrottle = ctrl.throttle;
 
     if (!paused) {

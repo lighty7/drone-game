@@ -319,6 +319,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </select>
                   </label>
 
+                  <label className="field" style={{ marginTop: 12 }}>
+                    <div className="field-row">
+                      <span>Turn assist (roll also turns the nose)</span>
+                    </div>
+                    <select
+                      value={String(settings.turnAssist)}
+                      onChange={(e) => update('turnAssist', Number(e.target.value))}
+                    >
+                      <option value="0">Off</option>
+                      <option value="0.4">Low</option>
+                      <option value="0.7">Normal</option>
+                      <option value="1">High</option>
+                    </select>
+                  </label>
+
                   <div className="help-note" style={{ marginTop: 12 }}>
                     Mode 2 Sticks: Left = Throttle / Yaw, Right = Pitch / Roll. D-pad + A/B
                     navigate menus.

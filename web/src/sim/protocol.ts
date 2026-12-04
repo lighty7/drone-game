@@ -191,6 +191,8 @@ export interface AppSettings {
   freeFlightForestDensity: ForestDensity;
   freeFlightTimeOfDay: TimeOfDay;
   touchControls: TouchControlsSetting;
+  /** 0..1: share of roll mixed into yaw in Angle/GPS modes so banking turns the nose. */
+  turnAssist: number;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -218,6 +220,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   freeFlightForestDensity: 'standard',
   freeFlightTimeOfDay: 'midday',
   touchControls: 'auto',
+  turnAssist: 0.7,
 };
 
 /**
