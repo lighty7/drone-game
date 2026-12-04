@@ -1,4 +1,5 @@
 import { parseTerrainGrid, sampleTerrainHeight } from '../sim/obstacles';
+import type { ForestDensity } from '../sim/protocol';
 
 export type TerrainFeature =
   | {
@@ -145,10 +146,18 @@ function describeLandmark(
   return `on the ${cardinalSector(x, y)} ridge`;
 }
 
+export interface WorldGenOptions {
+  forestDensity?: ForestDensity;
+}
+
 /**
  * Deterministic seeded world generator producing a sim-core config JSON extending GameSim.default_config().
  */
-export function generateWorld(defaultConfigJson: string, seed: number): GeneratedWorld {
+export function generateWorld(
+  defaultConfigJson: string,
+  seed: number,
+  options?: WorldGenOptions,
+): GeneratedWorld {
   const rng = mulberry32(seed || 1);
 
   let baseCfg: Record<string, unknown> = {};
@@ -328,9 +337,14 @@ export function generateWorld(defaultConfigJson: string, seed: number): Generate
   }
 
   // 5. Dense forest patches (avoid origin, town, lake, pads)
+  const density: ForestDensity = options?.forestDensity ?? 'standard';
+  const targetPatches = density === 'sparse' ? 3 : density === 'dense' ? 9 : 6;
+  const maxPatchTries = density === 'dense' ? 240 : 160;
+  const countMult = density === 'sparse' ? 0.55 : density === 'dense' ? 1.45 : 1.0;
+
   const forestPatches: ForestPatch[] = [];
   let patchTries = 0;
-  while (forestPatches.length < 6 && patchTries < 160) {
+  while (forestPatches.length < targetPatches && patchTries < maxPatchTries) {
     patchTries++;
     const r = 110 + rng() * 285;
     const a = rng() * Math.PI * 2;
@@ -348,7 +362,7 @@ export function generateWorld(defaultConfigJson: string, seed: number): Generate
       x: fx,
       y: fy,
       radius: fRadius,
-      count: 26 + Math.floor(rng() * 14),
+      count: Math.max(8, Math.round((26 + Math.floor(rng() * 14)) * countMult)),
       min_radius: 2.0,
       max_radius: 3.8,
       min_height: 8.5,

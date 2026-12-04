@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   HINT_MULTIPLIERS,
   HINT_TIER_LABELS,
@@ -18,6 +18,7 @@ interface ContractBoardProps {
   onHintTierChange: (tier: HintTier) => void;
   onOpenSettings: () => void;
   onFreeFlight: () => void;
+  onBackToTitle?: () => void;
 }
 
 function formatSec(sec: number): string {
@@ -37,8 +38,27 @@ export const ContractBoard: React.FC<ContractBoardProps> = ({
   onHintTierChange,
   onOpenSettings,
   onFreeFlight,
+  onBackToTitle,
 }) => {
   const [seedDraft, setSeedDraft] = useState<string>(String(worldMeta?.seed ?? 1337));
+
+  useEffect(() => {
+    if (worldMeta?.seed) {
+      setSeedDraft(String(worldMeta.seed));
+    }
+  }, [worldMeta?.seed]);
+
+  useEffect(() => {
+    if (!open || !onBackToTitle) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        onBackToTitle();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onBackToTitle]);
 
   if (!open) return null;
 
@@ -58,7 +78,7 @@ export const ContractBoard: React.FC<ContractBoardProps> = ({
 
   return (
     <div className="modal-backdrop">
-      <div className="board-modal">
+      <div className="board-modal screen-fade">
         <div className="settings-hdr">
           <div>
             <h2>DISPATCH CONTRACT BOARD</h2>
@@ -70,6 +90,11 @@ export const ContractBoard: React.FC<ContractBoardProps> = ({
             )}
           </div>
           <div className="board-hdr-actions">
+            {onBackToTitle && (
+              <button type="button" className="hud-btn" onClick={onBackToTitle}>
+                TITLE [ESC]
+              </button>
+            )}
             <button type="button" className="hud-btn" onClick={onOpenSettings}>
               SETTINGS [TAB]
             </button>

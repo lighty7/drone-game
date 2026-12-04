@@ -74,30 +74,147 @@ export const HINT_MULTIPLIERS: Record<HintTier, number> = {
   circle_line: 0.8,
 };
 
+export type KeyAction =
+  | 'pitchForward'
+  | 'pitchBack'
+  | 'rollLeft'
+  | 'rollRight'
+  | 'yawLeft'
+  | 'yawRight'
+  | 'throttleUp'
+  | 'throttleDown'
+  | 'modeAngle'
+  | 'modeGps'
+  | 'modeAcro'
+  | 'cycleCamera'
+  | 'resetFlight'
+  | 'pause';
+
+export type KeyBindings = Record<KeyAction, string>;
+
+export const DEFAULT_KEYBINDS: KeyBindings = {
+  pitchForward: 'KeyW',
+  pitchBack: 'KeyS',
+  rollLeft: 'KeyA',
+  rollRight: 'KeyD',
+  yawLeft: 'KeyQ',
+  yawRight: 'KeyE',
+  throttleUp: 'Space',
+  throttleDown: 'ShiftLeft',
+  modeAngle: 'Digit1',
+  modeGps: 'Digit2',
+  modeAcro: 'Digit3',
+  cycleCamera: 'KeyC',
+  resetFlight: 'KeyR',
+  pause: 'Escape',
+};
+
+export const KEY_ACTION_ORDER: KeyAction[] = [
+  'pitchForward',
+  'pitchBack',
+  'rollLeft',
+  'rollRight',
+  'yawLeft',
+  'yawRight',
+  'throttleUp',
+  'throttleDown',
+  'modeAngle',
+  'modeGps',
+  'modeAcro',
+  'cycleCamera',
+  'resetFlight',
+  'pause',
+];
+
+export const KEY_ACTION_LABELS: Record<KeyAction, string> = {
+  pitchForward: 'Pitch Forward',
+  pitchBack: 'Pitch Back',
+  rollLeft: 'Roll Left',
+  rollRight: 'Roll Right',
+  yawLeft: 'Yaw Left',
+  yawRight: 'Yaw Right',
+  throttleUp: 'Throttle Up',
+  throttleDown: 'Throttle Down',
+  modeAngle: 'Mode: Angle',
+  modeGps: 'Mode: GPS-Assist',
+  modeAcro: 'Mode: Acro',
+  cycleCamera: 'Cycle Camera',
+  resetFlight: 'Reset Drone',
+  pause: 'Pause Menu',
+};
+
+export function formatKeyCode(code: string): string {
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  if (code === 'Space') return 'SPACE';
+  if (code === 'ShiftLeft') return 'L-SHIFT';
+  if (code === 'ShiftRight') return 'R-SHIFT';
+  if (code === 'ControlLeft') return 'L-CTRL';
+  if (code === 'ControlRight') return 'R-CTRL';
+  if (code === 'AltLeft') return 'L-ALT';
+  if (code === 'AltRight') return 'R-ALT';
+  if (code === 'Escape') return 'ESC';
+  if (code === 'ArrowUp') return 'UP';
+  if (code === 'ArrowDown') return 'DOWN';
+  if (code === 'ArrowLeft') return 'LEFT';
+  if (code === 'ArrowRight') return 'RIGHT';
+  return code.toUpperCase();
+}
+
+export type GraphicsPreset = 'low' | 'medium' | 'high';
+export type ForestDensity = 'sparse' | 'standard' | 'dense';
+export type TimeOfDay = 'dawn' | 'midday' | 'dusk';
+
 export interface AppSettings {
   cameraUptiltDeg: number;
   fovDeg: number;
+  speedFovEnabled: boolean;
+  speedFovMaxDeg: number;
   rcRate: number;
   superRate: number;
   expo: number;
+  keyboardSmoothing: number;
   mode: FlightMode;
   gamepadCenterHover: boolean;
+  gamepadDeadzone: number;
+  gamepadExpo: number;
+  keybinds: KeyBindings;
+  graphicsPreset: GraphicsPreset;
+  pixelRatioCap: number;
+  fogDistanceM: number;
+  masterVolume: number;
+  effectsVolume: number;
   hintTier: HintTier;
   audioMuted: boolean;
   minimapRotating: boolean;
+  freeFlightForestDensity: ForestDensity;
+  freeFlightTimeOfDay: TimeOfDay;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
   cameraUptiltDeg: 25,
   fovDeg: 95,
+  speedFovEnabled: true,
+  speedFovMaxDeg: 18,
   rcRate: 1.0,
   superRate: 0.7,
   expo: 0.25,
+  keyboardSmoothing: 1.0,
   mode: 0,
   gamepadCenterHover: true,
+  gamepadDeadzone: 0.05,
+  gamepadExpo: 0.25,
+  keybinds: { ...DEFAULT_KEYBINDS },
+  graphicsPreset: 'high',
+  pixelRatioCap: 2.0,
+  fogDistanceM: 700,
+  masterVolume: 0.75,
+  effectsVolume: 0.85,
   hintTier: 'circle',
   audioMuted: false,
   minimapRotating: false,
+  freeFlightForestDensity: 'standard',
+  freeFlightTimeOfDay: 'midday',
 };
 
 /**

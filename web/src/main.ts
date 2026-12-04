@@ -5,18 +5,24 @@ import { InputManager } from './input/inputManager';
 import { simQuatToAttitude } from './render/coords';
 import { DroneScene } from './render/scene';
 import {
+  DEFAULT_KEYBINDS,
   DEFAULT_SETTINGS,
+  KEY_ACTION_ORDER,
   STATE_IDX,
   type AppSettings,
   type CameraMode,
   type FlightMode,
+  type ForestDensity,
+  type GraphicsPreset,
   type HintTier,
+  type KeyBindings,
   type SimBackend,
   type TargetZone,
+  type TimeOfDay,
   type WorkerInMessage,
   type WorkerOutMessage,
 } from './sim/protocol';
-import { ProximityAudio } from './game/audio';
+import { GameAudio } from './game/audio';
 import {
   FlightMetricsTracker,
   PAD_CAPTURE_RADIUS_M,
@@ -37,7 +43,9 @@ import {
 } from './game/world';
 import type { MissionHudView, TelemetryView } from './hud/HudOverlay';
 import { App } from './ui/App';
+import type { SettingsTab } from './ui/SettingsPanel';
 
+const APP_VERSION = '0.1.0';
 const SETTINGS_STORAGE_KEY = 'fpv_delivery_settings_v1';
 const CAMERA_CYCLE: CameraMode[] = ['fpv', 'chase', 'map'];
 
@@ -45,26 +53,73 @@ function isHintTier(v: unknown): v is HintTier {
   return v === 'off' || v === 'circle' || v === 'circle_line';
 }
 
+function isGraphicsPreset(v: unknown): v is GraphicsPreset {
+  return v === 'low' || v === 'medium' || v === 'high';
+}
+
+function isForestDensity(v: unknown): v is ForestDensity {
+  return v === 'sparse' || v === 'standard' || v === 'dense';
+}
+
+function isTimeOfDay(v: unknown): v is TimeOfDay {
+  return v === 'dawn' || v === 'midday' || v === 'dusk';
+}
+
+function numOr(v: unknown, fallback: number, min: number, max: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return v < min ? min : v > max ? max : v;
+}
+
+function mergeKeybinds(raw: unknown): KeyBindings {
+  const next: KeyBindings = { ...DEFAULT_KEYBINDS };
+  if (!raw || typeof raw !== 'object') return next;
+  const rec = raw as Record<string, unknown>;
+  for (const action of KEY_ACTION_ORDER) {
+    const val = rec[action];
+    if (typeof val === 'string' && val.length > 0) {
+      next[action] = val;
+    }
+  }
+  return next;
+}
+
 function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
+    if (!raw) return { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     return {
-      cameraUptiltDeg:
-        typeof parsed.cameraUptiltDeg === 'number'
-          ? parsed.cameraUptiltDeg
-          : DEFAULT_SETTINGS.cameraUptiltDeg,
-      fovDeg: typeof parsed.fovDeg === 'number' ? parsed.fovDeg : DEFAULT_SETTINGS.fovDeg,
-      rcRate: typeof parsed.rcRate === 'number' ? parsed.rcRate : DEFAULT_SETTINGS.rcRate,
-      superRate:
-        typeof parsed.superRate === 'number' ? parsed.superRate : DEFAULT_SETTINGS.superRate,
-      expo: typeof parsed.expo === 'number' ? parsed.expo : DEFAULT_SETTINGS.expo,
+      cameraUptiltDeg: numOr(parsed.cameraUptiltDeg, DEFAULT_SETTINGS.cameraUptiltDeg, 0, 55),
+      fovDeg: numOr(parsed.fovDeg, DEFAULT_SETTINGS.fovDeg, 70, 130),
+      speedFovEnabled:
+        typeof parsed.speedFovEnabled === 'boolean'
+          ? parsed.speedFovEnabled
+          : DEFAULT_SETTINGS.speedFovEnabled,
+      speedFovMaxDeg: numOr(parsed.speedFovMaxDeg, DEFAULT_SETTINGS.speedFovMaxDeg, 0, 30),
+      rcRate: numOr(parsed.rcRate, DEFAULT_SETTINGS.rcRate, 0.4, 2.2),
+      superRate: numOr(parsed.superRate, DEFAULT_SETTINGS.superRate, 0, 0.9),
+      expo: numOr(parsed.expo, DEFAULT_SETTINGS.expo, 0, 0.8),
+      keyboardSmoothing: numOr(
+        parsed.keyboardSmoothing,
+        DEFAULT_SETTINGS.keyboardSmoothing,
+        0,
+        2.5,
+      ),
       mode: parsed.mode === 1 || parsed.mode === 2 ? parsed.mode : 0,
       gamepadCenterHover:
         typeof parsed.gamepadCenterHover === 'boolean'
           ? parsed.gamepadCenterHover
           : DEFAULT_SETTINGS.gamepadCenterHover,
+      gamepadDeadzone: numOr(parsed.gamepadDeadzone, DEFAULT_SETTINGS.gamepadDeadzone, 0, 0.3),
+      gamepadExpo: numOr(parsed.gamepadExpo, DEFAULT_SETTINGS.gamepadExpo, 0, 0.9),
+      keybinds: mergeKeybinds(parsed.keybinds),
+      graphicsPreset: isGraphicsPreset(parsed.graphicsPreset)
+        ? parsed.graphicsPreset
+        : DEFAULT_SETTINGS.graphicsPreset,
+      pixelRatioCap: numOr(parsed.pixelRatioCap, DEFAULT_SETTINGS.pixelRatioCap, 0.75, 2.5),
+      fogDistanceM: numOr(parsed.fogDistanceM, DEFAULT_SETTINGS.fogDistanceM, 300, 1600),
+      masterVolume: numOr(parsed.masterVolume, DEFAULT_SETTINGS.masterVolume, 0, 1),
+      effectsVolume: numOr(parsed.effectsVolume, DEFAULT_SETTINGS.effectsVolume, 0, 1),
       hintTier: isHintTier(parsed.hintTier) ? parsed.hintTier : DEFAULT_SETTINGS.hintTier,
       audioMuted:
         typeof parsed.audioMuted === 'boolean' ? parsed.audioMuted : DEFAULT_SETTINGS.audioMuted,
@@ -72,9 +127,15 @@ function loadSettings(): AppSettings {
         typeof parsed.minimapRotating === 'boolean'
           ? parsed.minimapRotating
           : DEFAULT_SETTINGS.minimapRotating,
+      freeFlightForestDensity: isForestDensity(parsed.freeFlightForestDensity)
+        ? parsed.freeFlightForestDensity
+        : DEFAULT_SETTINGS.freeFlightForestDensity,
+      freeFlightTimeOfDay: isTimeOfDay(parsed.freeFlightTimeOfDay)
+        ? parsed.freeFlightTimeOfDay
+        : DEFAULT_SETTINGS.freeFlightTimeOfDay,
     };
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, keybinds: { ...DEFAULT_KEYBINDS } };
   }
 }
 
@@ -117,7 +178,13 @@ function main(): void {
   let settings = loadSettings();
   let cameraMode: CameraMode = 'fpv';
   let backend: SimBackend = 'mock';
+  let pauseOpen = false;
   let settingsOpen = false;
+  let settingsInitialTab: SettingsTab = 'controls';
+  let controlsGuideOpen = false;
+  let creditsOpen = false;
+  let freeFlightSetupOpen = false;
+
   let terrainJson = '';
   let obstaclesJson = '';
   let worldVersion = 0;
@@ -130,8 +197,12 @@ function main(): void {
   // World & contract state
   let defaultConfigJson = '';
   let worldMeta: WorldMeta | null = null;
-  let loadingStage = 'Requesting simulation engine defaults...';
-  let phase: GamePhase = 'loading';
+  let worldReady = false;
+  let loadedForestDensity: ForestDensity = 'standard';
+  let activeGenForestDensity: ForestDensity = 'standard';
+  let pendingAfterLoad: 'title' | 'board' | 'free_flight' = 'title';
+  let loadingStage = 'Initializing simulation engine...';
+  let phase: GamePhase = 'title';
   let contractBatchIndex = 0;
   let contracts: ContractSpec[] = [];
   let selectedContract: ContractSpec | null = null;
@@ -142,12 +213,25 @@ function main(): void {
   let testCtrl: { throttle: number; roll: number; pitch: number; yaw: number } | null = null;
 
   const tracker = new FlightMetricsTracker();
-  const proximityAudio = new ProximityAudio();
-  proximityAudio.setMuted(settings.audioMuted);
+  const audio = new GameAudio();
+  audio.setMuted(settings.audioMuted);
+  audio.setVolumes(settings.masterVolume, settings.effectsVolume);
+  audio.setMenuAmbientActive(true);
 
   const scene = new DroneScene(viewportEl);
   scene.setCameraMode(cameraMode);
-  scene.setCameraSettings(settings.cameraUptiltDeg, settings.fovDeg);
+  scene.setCameraSettings(
+    settings.cameraUptiltDeg,
+    settings.fovDeg,
+    settings.speedFovEnabled,
+    settings.speedFovMaxDeg,
+  );
+  scene.setGraphicsSettings(
+    settings.pixelRatioCap,
+    settings.fogDistanceM,
+    settings.graphicsPreset,
+  );
+  scene.setTitleCinematic(true);
 
   const worker = new Worker(new URL('./worker/sim.worker.ts', import.meta.url), {
     type: 'module',
@@ -156,16 +240,36 @@ function main(): void {
   const postWorker = (msg: WorkerInMessage) => worker.postMessage(msg);
   const reactRoot = ReactDOM.createRoot(uiRootEl);
 
+  const isInFlightPhase = (): boolean =>
+    phase === 'fly_pickup' || phase === 'fly_delivery' || phase === 'free_flight';
+
   const shouldPauseSim = (): boolean =>
     settingsOpen ||
+    pauseOpen ||
+    controlsGuideOpen ||
+    creditsOpen ||
+    freeFlightSetupOpen ||
     phase === 'loading' ||
+    phase === 'title' ||
     phase === 'board' ||
     phase === 'briefing' ||
     phase === 'delivered' ||
     phase === 'failed';
 
   const syncPause = () => {
-    postWorker({ type: 'pause', paused: shouldPauseSim() });
+    const paused = shouldPauseSim();
+    postWorker({ type: 'pause', paused });
+    input.setFlightActive(!paused);
+    const ambientOn =
+      phase === 'title' ||
+      phase === 'board' ||
+      phase === 'briefing' ||
+      pauseOpen ||
+      settingsOpen ||
+      controlsGuideOpen ||
+      creditsOpen ||
+      freeFlightSetupOpen;
+    audio.setMenuAmbientActive(ambientOn);
   };
 
   const syncMissionTargetVisuals = () => {
@@ -214,9 +318,23 @@ function main(): void {
   const syncSettingsToSystems = (next: AppSettings) => {
     settings = next;
     saveSettings(next);
-    scene.setCameraSettings(next.cameraUptiltDeg, next.fovDeg);
-    input.setConfig(next.expo, next.gamepadCenterHover);
-    proximityAudio.setMuted(next.audioMuted);
+    scene.setCameraSettings(
+      next.cameraUptiltDeg,
+      next.fovDeg,
+      next.speedFovEnabled,
+      next.speedFovMaxDeg,
+    );
+    scene.setGraphicsSettings(next.pixelRatioCap, next.fogDistanceM, next.graphicsPreset);
+    input.setConfig({
+      expo: next.expo,
+      keyboardSmoothing: next.keyboardSmoothing,
+      gamepadCenterHover: next.gamepadCenterHover,
+      gamepadDeadzone: next.gamepadDeadzone,
+      gamepadExpo: next.gamepadExpo,
+      keybinds: next.keybinds,
+    });
+    audio.setMuted(next.audioMuted);
+    audio.setVolumes(next.masterVolume, next.effectsVolume);
     postWorker({ type: 'mode', mode: next.mode });
     postWorker({
       type: 'rates',
@@ -239,7 +357,34 @@ function main(): void {
       hintTier: settings.hintTier,
     });
     phase = outcome === 'DELIVERED' ? 'delivered' : 'failed';
+    pauseOpen = false;
     payloadLoaded = false;
+    postWorker({ type: 'set_payload', massKg: 0 });
+    syncMissionTargetVisuals();
+    syncPause();
+    renderUi();
+  };
+
+  const enterFreeFlightNow = (timeOfDay: TimeOfDay) => {
+    audio.unlock();
+    selectedContract = null;
+    payloadLoaded = false;
+    pauseOpen = false;
+    freeFlightSetupOpen = false;
+    fogResetKey++;
+    phase = 'free_flight';
+    awaitingReset = true;
+    scene.setTitleCinematic(false);
+    scene.setTimeOfDay(timeOfDay);
+    scene.clearState();
+    postWorker({ type: 'reset', seed: currentSeed });
+    postWorker({ type: 'mode', mode: settings.mode });
+    postWorker({
+      type: 'rates',
+      rcRate: settings.rcRate,
+      superRate: settings.superRate,
+      expo: settings.expo,
+    });
     postWorker({ type: 'set_payload', massKg: 0 });
     syncMissionTargetVisuals();
     syncPause();
@@ -248,15 +393,18 @@ function main(): void {
 
   const startContractFlight = () => {
     if (!selectedContract) return;
-    proximityAudio.unlock();
-    proximityAudio.reset();
+    audio.unlock();
+    audio.reset();
     tracker.reset(55);
     payloadLoaded = false;
+    pauseOpen = false;
     prevImpactSpeed = 0;
     lastResult = null;
     fogResetKey++;
     phase = 'fly_pickup';
     awaitingReset = true;
+    scene.setTitleCinematic(false);
+    scene.setTimeOfDay('midday');
     scene.clearState();
 
     postWorker({ type: 'reset', seed: currentSeed });
@@ -289,21 +437,33 @@ function main(): void {
         superRate: settings.superRate,
         expo: settings.expo,
       });
+      syncPause();
+      renderUi();
     }
   };
 
-  const startWorldGeneration = (seed: number) => {
+  const startWorldGeneration = (
+    seed: number,
+    targetAfterLoad: 'title' | 'board' | 'free_flight',
+    forestDensity: ForestDensity = 'standard',
+    keepTitleVisible = false,
+  ) => {
     currentSeed = seed;
-    phase = 'loading';
+    pendingAfterLoad = targetAfterLoad;
+    activeGenForestDensity = forestDensity;
+    worldReady = false;
+    if (!keepTitleVisible) {
+      phase = 'loading';
+      scene.setTitleCinematic(false);
+    }
     loadingStage = 'Generating terrain, town, lake and forest...';
     selectedContract = null;
     lastResult = null;
     syncPause();
     renderUi();
 
-    // Yield one frame so the loading overlay paints cleanly before synchronous generation/worker init
     requestAnimationFrame(() => {
-      const generated = generateWorld(defaultConfigJson, currentSeed);
+      const generated = generateWorld(defaultConfigJson, currentSeed, { forestDensity });
       worldMeta = generated.meta;
       loadingStage = 'Creating physics simulation from world config...';
       renderUi();
@@ -316,9 +476,48 @@ function main(): void {
     });
   };
 
+  const quitToTitle = () => {
+    pauseOpen = false;
+    settingsOpen = false;
+    controlsGuideOpen = false;
+    creditsOpen = false;
+    freeFlightSetupOpen = false;
+    selectedContract = null;
+    payloadLoaded = false;
+    postWorker({ type: 'set_payload', massKg: 0 });
+    phase = 'title';
+    scene.setTimeOfDay('midday');
+    scene.setTitleCinematic(true);
+    syncMissionTargetVisuals();
+    syncPause();
+    renderUi();
+  };
+
+  const openContractBoard = () => {
+    pauseOpen = false;
+    settingsOpen = false;
+    controlsGuideOpen = false;
+    creditsOpen = false;
+    freeFlightSetupOpen = false;
+    payloadLoaded = false;
+    postWorker({ type: 'set_payload', massKg: 0 });
+    scene.setTimeOfDay('midday');
+    if (!worldReady || loadedForestDensity !== 'standard') {
+      contractBatchIndex = 0;
+      startWorldGeneration(currentSeed, 'board', 'standard', false);
+      return;
+    }
+    phase = 'board';
+    scene.setTitleCinematic(false);
+    syncMissionTargetVisuals();
+    syncPause();
+    renderUi();
+  };
+
   const renderUi = () => {
     reactRoot.render(
       React.createElement(App, {
+        version: APP_VERSION,
         telemetry,
         mission: buildMissionHud(),
         settings,
@@ -330,27 +529,63 @@ function main(): void {
         worldVersion,
         fogResetKey,
         worldMeta,
+        worldReady,
         loadingStage,
         currentSeed,
         contracts,
         selectedContract,
         lastResult,
         targetZone,
+        pauseOpen,
         settingsOpen,
+        settingsInitialTab,
+        controlsGuideOpen,
+        creditsOpen,
+        freeFlightSetupOpen,
         onSettingsChange: (next) => {
           syncSettingsToSystems(next);
           renderUi();
         },
-        onSettingsToggle: (open) => {
+        onSettingsToggle: (open, tab) => {
           settingsOpen = open;
+          if (tab) settingsInitialTab = tab;
           syncPause();
           renderUi();
         },
+        onPauseToggle: (open) => {
+          if (!isInFlightPhase()) return;
+          pauseOpen = open;
+          syncPause();
+          renderUi();
+        },
+        onControlsGuideToggle: (open) => {
+          controlsGuideOpen = open;
+          syncPause();
+          renderUi();
+        },
+        onCreditsToggle: (open) => {
+          creditsOpen = open;
+          syncPause();
+          renderUi();
+        },
+        onFreeFlightSetupToggle: (open) => {
+          freeFlightSetupOpen = open;
+          syncPause();
+          renderUi();
+        },
+        onCaptureKeyChange: (capturing) => {
+          input.setCaptureMode(capturing);
+        },
         onResetDefaults: () => {
-          syncSettingsToSystems({ ...DEFAULT_SETTINGS });
+          syncSettingsToSystems({
+            ...DEFAULT_SETTINGS,
+            keybinds: { ...DEFAULT_KEYBINDS },
+          });
           renderUi();
         },
         onResetFlight: resetFlight,
+        onPlayFromTitle: openContractBoard,
+        onQuitToTitle: quitToTitle,
         onSelectContract: (contract) => {
           selectedContract = contract;
           phase = 'briefing';
@@ -365,43 +600,34 @@ function main(): void {
         },
         onRegenerateWorld: (nextSeed) => {
           contractBatchIndex = 0;
-          startWorldGeneration(nextSeed);
+          startWorldGeneration(nextSeed, 'board', 'standard', false);
         },
         onHintTierChange: (tier) => {
           syncSettingsToSystems({ ...settings, hintTier: tier });
           renderUi();
         },
         onStartContract: startContractFlight,
-        onBackToBoard: () => {
-          phase = 'board';
-          payloadLoaded = false;
-          postWorker({ type: 'set_payload', massKg: 0 });
-          syncMissionTargetVisuals();
-          syncPause();
-          renderUi();
-        },
+        onBackToBoard: openContractBoard,
         onRetryContract: startContractFlight,
         onFreeFlight: () => {
-          proximityAudio.unlock();
-          selectedContract = null;
-          payloadLoaded = false;
-          phase = 'free_flight';
-          awaitingReset = true;
-          scene.clearState();
-          postWorker({ type: 'reset', seed: currentSeed });
-          postWorker({ type: 'mode', mode: settings.mode });
-          postWorker({
-            type: 'rates',
-            rcRate: settings.rcRate,
-            superRate: settings.superRate,
-            expo: settings.expo,
+          enterFreeFlightNow(settings.freeFlightTimeOfDay);
+        },
+        onLaunchCustomFreeFlight: (seed, forestDensity, timeOfDay) => {
+          syncSettingsToSystems({
+            ...settings,
+            freeFlightForestDensity: forestDensity,
+            freeFlightTimeOfDay: timeOfDay,
           });
-          syncMissionTargetVisuals();
-          syncPause();
-          renderUi();
+          freeFlightSetupOpen = false;
+          if (!worldReady || seed !== currentSeed || forestDensity !== loadedForestDensity) {
+            contractBatchIndex = 0;
+            startWorldGeneration(seed, 'free_flight', forestDensity, false);
+          } else {
+            enterFreeFlightNow(timeOfDay);
+          }
         },
         onToggleAudioMute: () => {
-          proximityAudio.unlock();
+          audio.unlock();
           syncSettingsToSystems({ ...settings, audioMuted: !settings.audioMuted });
           renderUi();
         },
@@ -409,6 +635,11 @@ function main(): void {
           syncSettingsToSystems({ ...settings, minimapRotating: !settings.minimapRotating });
           renderUi();
         },
+        onHoverBlip: () => audio.playHoverBlip(),
+        onClickBlip: () => audio.playClickBlip(),
+        onBackBlip: () => audio.playBackBlip(),
+        onLockedBlip: () => audio.playLockedBlip(),
+        onUnlockAudio: () => audio.unlock(),
       }),
     );
   };
@@ -426,22 +657,42 @@ function main(): void {
     },
     onReset: resetFlight,
     onToggleSettings: () => {
+      if (!isInFlightPhase()) return;
       settingsOpen = !settingsOpen;
+      if (settingsOpen) settingsInitialTab = 'handling';
+      syncPause();
+      renderUi();
+    },
+    onTogglePause: () => {
+      if (!isInFlightPhase()) return;
+      pauseOpen = !pauseOpen;
+      if (pauseOpen) {
+        audio.playClickBlip();
+      } else {
+        audio.playBackBlip();
+      }
       syncPause();
       renderUi();
     },
   });
-  input.setConfig(settings.expo, settings.gamepadCenterHover);
+  input.setConfig({
+    expo: settings.expo,
+    keyboardSmoothing: settings.keyboardSmoothing,
+    gamepadCenterHover: settings.gamepadCenterHover,
+    gamepadDeadzone: settings.gamepadDeadzone,
+    gamepadExpo: settings.gamepadExpo,
+    keybinds: settings.keybinds,
+  });
+  input.setFlightActive(false);
 
   const unlockAudioOnce = () => {
-    proximityAudio.unlock();
+    audio.unlock();
     window.removeEventListener('pointerdown', unlockAudioOnce);
     window.removeEventListener('keydown', unlockAudioOnce);
   };
   window.addEventListener('pointerdown', unlockAudioOnce);
   window.addEventListener('keydown', unlockAudioOnce);
 
-  // Hook for external testing if needed
   (window as unknown as { __setTargetZone?: (z: TargetZone | null) => void }).__setTargetZone = (
     zone: TargetZone | null,
   ) => {
@@ -450,7 +701,18 @@ function main(): void {
   };
 
   (window as unknown as Record<string, unknown>).__game = {
-    get: () => ({ phase, telemetry, selectedContract, worldMeta, contracts, obstaclesJson, terrainJson, lastResult, payloadLoaded }),
+    get: () => ({
+      phase,
+      telemetry,
+      selectedContract,
+      worldMeta,
+      contracts,
+      obstaclesJson,
+      terrainJson,
+      lastResult,
+      payloadLoaded,
+      pauseOpen,
+    }),
     setCtrl: (c: { throttle: number; roll: number; pitch: number; yaw: number } | null) => {
       testCtrl = c;
     },
@@ -461,12 +723,14 @@ function main(): void {
     if (msg.type === 'default_config') {
       defaultConfigJson = msg.configJson;
       backend = msg.backend;
-      startWorldGeneration(currentSeed);
+      startWorldGeneration(currentSeed, 'title', 'standard', true);
     } else if (msg.type === 'ready') {
       backend = msg.backend;
       terrainJson = msg.terrainJson;
       obstaclesJson = msg.obstaclesJson;
       worldVersion++;
+      worldReady = true;
+      loadedForestDensity = activeGenForestDensity;
       if (worldMeta) {
         worldMeta.lake.waterLevelZ = computeWaterLevelFromTerrain(terrainJson, worldMeta.lake);
         contracts = generateContractsForWorld(worldMeta, contractBatchIndex);
@@ -479,10 +743,22 @@ function main(): void {
         superRate: settings.superRate,
         expo: settings.expo,
       });
-      phase = 'board';
-      syncMissionTargetVisuals();
-      syncPause();
-      renderUi();
+
+      if (pendingAfterLoad === 'free_flight') {
+        enterFreeFlightNow(settings.freeFlightTimeOfDay);
+      } else if (pendingAfterLoad === 'board') {
+        phase = 'board';
+        scene.setTitleCinematic(false);
+        syncMissionTargetVisuals();
+        syncPause();
+        renderUi();
+      } else {
+        phase = 'title';
+        scene.setTitleCinematic(true);
+        syncMissionTargetVisuals();
+        syncPause();
+        renderUi();
+      }
     } else if (msg.type === 'world') {
       terrainJson = msg.terrainJson;
       obstaclesJson = msg.obstaclesJson;
@@ -565,7 +841,12 @@ function main(): void {
       };
 
       // Active contract state machine update
-      if (!paused && !awaitingReset && (phase === 'fly_pickup' || phase === 'fly_delivery') && selectedContract) {
+      if (
+        !paused &&
+        !awaitingReset &&
+        (phase === 'fly_pickup' || phase === 'fly_delivery') &&
+        selectedContract
+      ) {
         tracker.captureStartBattery(telemetry.batteryWh);
         tracker.step(dt, ctrl);
 
@@ -597,7 +878,7 @@ function main(): void {
         }
 
         if (failedReason) {
-          proximityAudio.update(dt, false, 999);
+          audio.update(dt, false, 999);
           finishContract('FAILED', failedReason);
         } else {
           const obj = getActiveObjective(phase, selectedContract);
@@ -609,7 +890,7 @@ function main(): void {
               (telemetry.grounded || telemetry.agl < 0.45);
             const hold = tracker.updatePadHold(dt, onPad);
 
-            proximityAudio.update(dt, true, distToPad);
+            audio.update(dt, true, distToPad);
 
             if (hold >= PAD_HOLD_REQUIRED_S) {
               if (phase === 'fly_pickup') {
@@ -619,7 +900,7 @@ function main(): void {
                 prevImpactSpeed = telemetry.lastImpactSpeed;
                 postWorker({ type: 'set_payload', massKg: selectedContract.payloadMassKg });
                 phase = 'fly_delivery';
-                proximityAudio.reset();
+                audio.reset();
                 syncMissionTargetVisuals();
                 renderUi();
               } else {
@@ -627,17 +908,17 @@ function main(): void {
                 tracker.resetHold();
                 payloadLoaded = false;
                 postWorker({ type: 'set_payload', massKg: 0 });
-                proximityAudio.update(dt, false, 999);
+                audio.update(dt, false, 999);
                 finishContract('DELIVERED', null);
               }
             }
           }
         }
       } else {
-        proximityAudio.update(dt, false, 999);
+        audio.update(dt, false, 999);
       }
 
-      if (nowMs - lastUiMs >= 16) {
+      if (!paused && nowMs - lastUiMs >= 16) {
         lastUiMs = nowMs;
         renderUi();
       }

@@ -5,7 +5,14 @@ import {
   sampleTerrainHeight,
   type TerrainGrid,
 } from '../sim/obstacles';
-import { STATE_IDX, STATE_LEN, type CameraMode, type TargetZone } from '../sim/protocol';
+import {
+  STATE_IDX,
+  STATE_LEN,
+  type CameraMode,
+  type GraphicsPreset,
+  type TargetZone,
+  type TimeOfDay,
+} from '../sim/protocol';
 import type { PadSite, WorldMeta } from '../game/world';
 import { simPosToThree, simQuatToThreeMesh } from './coords';
 
@@ -24,11 +31,20 @@ export class DroneScene {
   private readonly fpvCamera: THREE.PerspectiveCamera;
   private readonly chaseCamera: THREE.PerspectiveCamera;
   private readonly mapCamera: THREE.OrthographicCamera;
+  private readonly titleCamera: THREE.PerspectiveCamera;
   private cameraMode: CameraMode = 'fpv';
 
   private baseFovDeg = 95;
   private currentFovDeg = 95;
   private uptiltDeg = 25;
+  private speedFovEnabled = true;
+  private speedFovMaxDeg = 18;
+
+  private titleCinematic = false;
+  private titleTime = 0;
+
+  private hemiLight!: THREE.HemisphereLight;
+  private sunLight!: THREE.DirectionalLight;
 
   private readonly worldGroup = new THREE.Group();
   private readonly missionGroup = new THREE.Group();
@@ -72,6 +88,7 @@ export class DroneScene {
   private readonly tmpFwd = new THREE.Vector3();
   private readonly tmpDesiredChase = new THREE.Vector3();
   private readonly tmpDesiredLook = new THREE.Vector3();
+  private readonly titleEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -90,8 +107,9 @@ export class DroneScene {
     this.scene.fog = new THREE.FogExp2(SKY_COLOR, FOG_DENSITY);
 
     const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
-    this.fpvCamera = new THREE.PerspectiveCamera(this.baseFovDeg, aspect, 0.08, 1400);
-    this.chaseCamera = new THREE.PerspectiveCamera(72, aspect, 0.15, 1400);
+    this.fpvCamera = new THREE.PerspectiveCamera(this.baseFovDeg, aspect, 0.08, 1600);
+    this.chaseCamera = new THREE.PerspectiveCamera(72, aspect, 0.15, 1600);
+    this.titleCamera = new THREE.PerspectiveCamera(62, aspect, 0.2, 1600);
     const orthoHalf = 95;
     this.mapCamera = new THREE.OrthographicCamera(
       -orthoHalf * aspect,
@@ -135,6 +153,9 @@ export class DroneScene {
     this.chaseCamera.aspect = aspect;
     this.chaseCamera.updateProjectionMatrix();
 
+    this.titleCamera.aspect = aspect;
+    this.titleCamera.updateProjectionMatrix();
+
     const orthoHalf = 95;
     this.mapCamera.left = -orthoHalf * aspect;
     this.mapCamera.right = orthoHalf * aspect;
@@ -144,23 +165,23 @@ export class DroneScene {
   };
 
   private setupLights(): void {
-    const hemi = new THREE.HemisphereLight(0xd9e8f5, 0x3b4236, 0.75);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(0xd9e8f5, 0x3b4236, 0.75);
+    this.scene.add(this.hemiLight);
 
-    const sun = new THREE.DirectionalLight(0xfff4e0, 1.55);
-    sun.position.set(160, 260, 140);
-    sun.castShadow = true;
-    sun.shadow.mapSize.width = 2048;
-    sun.shadow.mapSize.height = 2048;
-    sun.shadow.camera.near = 20;
-    sun.shadow.camera.far = 700;
+    this.sunLight = new THREE.DirectionalLight(0xfff4e0, 1.55);
+    this.sunLight.position.set(160, 260, 140);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.width = 2048;
+    this.sunLight.shadow.mapSize.height = 2048;
+    this.sunLight.shadow.camera.near = 20;
+    this.sunLight.shadow.camera.far = 700;
     const d = 240;
-    sun.shadow.camera.left = -d;
-    sun.shadow.camera.right = d;
-    sun.shadow.camera.top = d;
-    sun.shadow.camera.bottom = -d;
-    sun.shadow.bias = -0.0005;
-    this.scene.add(sun);
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0005;
+    this.scene.add(this.sunLight);
   }
 
   private buildDroneModel(): void {
@@ -642,10 +663,75 @@ export class DroneScene {
     // Hide central body in FPV? Keep rotors subtle or keep fpvMount ahead of nose (already ahead at -0.15)
   }
 
-  setCameraSettings(uptiltDeg: number, fovDeg: number): void {
+  setCameraSettings(
+    uptiltDeg: number,
+    fovDeg: number,
+    speedFovEnabled = true,
+    speedFovMaxDeg = 18,
+  ): void {
     this.uptiltDeg = clamp(uptiltDeg, 0, 60);
     this.baseFovDeg = clamp(fovDeg, 60, 135);
+    this.speedFovEnabled = speedFovEnabled;
+    this.speedFovMaxDeg = clamp(speedFovMaxDeg, 0, 30);
     this.fpvMount.rotation.x = THREE.MathUtils.degToRad(this.uptiltDeg);
+  }
+
+  setTitleCinematic(active: boolean): void {
+    this.titleCinematic = active;
+    if (active) {
+      this.droneRoot.visible = true;
+      this.statusLedMat.color.setHex(0x2ecc71);
+    }
+  }
+
+  setTimeOfDay(tod: TimeOfDay): void {
+    if (tod === 'dawn') {
+      const sky = 0xd29c82;
+      (this.scene.background as THREE.Color).setHex(sky);
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.setHex(sky);
+      }
+      this.hemiLight.color.setHex(0xf3cbb0);
+      this.hemiLight.groundColor.setHex(0x2d3238);
+      this.hemiLight.intensity = 0.65;
+      this.sunLight.color.setHex(0xffb570);
+      this.sunLight.intensity = 1.35;
+      this.sunLight.position.set(230, 88, -165);
+      this.renderer.toneMappingExposure = 1.0;
+    } else if (tod === 'dusk') {
+      const sky = 0x4b5f75;
+      (this.scene.background as THREE.Color).setHex(sky);
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.setHex(sky);
+      }
+      this.hemiLight.color.setHex(0x8da6c0);
+      this.hemiLight.groundColor.setHex(0x1f242c);
+      this.hemiLight.intensity = 0.56;
+      this.sunLight.color.setHex(0xff9252);
+      this.sunLight.intensity = 1.15;
+      this.sunLight.position.set(-235, 68, 155);
+      this.renderer.toneMappingExposure = 0.96;
+    } else {
+      (this.scene.background as THREE.Color).setHex(SKY_COLOR);
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.setHex(SKY_COLOR);
+      }
+      this.hemiLight.color.setHex(0xd9e8f5);
+      this.hemiLight.groundColor.setHex(0x3b4236);
+      this.hemiLight.intensity = 0.75;
+      this.sunLight.color.setHex(0xfff4e0);
+      this.sunLight.intensity = 1.55;
+      this.sunLight.position.set(160, 260, 140);
+      this.renderer.toneMappingExposure = 1.05;
+    }
+  }
+
+  setGraphicsSettings(pixelRatioCap: number, fogDistanceM: number, _preset: GraphicsPreset): void {
+    const cap = clamp(pixelRatioCap, 0.75, 2.5);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap));
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.density = 1 / clamp(fogDistanceM, 250, 2000);
+    }
   }
 
   getInterpolatedState(): Float64Array | null {
@@ -688,7 +774,84 @@ export class DroneScene {
     return this.interpState;
   }
 
+  private renderTitleCinematic(frameDt: number): void {
+    const dt = Math.min(0.05, Math.max(0.001, frameDt));
+    this.titleTime += dt;
+    const t = this.titleTime;
+
+    const pathPos = (timeSec: number) => {
+      const sx = Math.sin(timeSec * 0.11) * 140 + Math.cos(timeSec * 0.065) * 45;
+      const sy = Math.cos(timeSec * 0.085) * 140 + Math.sin(timeSec * 0.055) * 45;
+      const gh = this.terrainGrid ? sampleTerrainHeight(this.terrainGrid, sx, sy) : 0;
+      const sz = gh + 28 + Math.sin(timeSec * 0.48) * 3.2;
+      return { sx, sy, sz };
+    };
+
+    const p0 = pathPos(t);
+    const p1 = pathPos(t + 0.08);
+    const p2 = pathPos(t + 0.16);
+
+    simPosToThree(p0.sx, p0.sy, p0.sz, this.tmpPos);
+    this.droneRoot.position.copy(this.tmpPos);
+
+    // Heading along horizontal path velocity in Three space (+X east, -Z north)
+    const vx = p1.sx - p0.sx;
+    const vz = -(p1.sy - p0.sy);
+    const vx2 = p2.sx - p1.sx;
+    const vz2 = -(p2.sy - p1.sy);
+
+    const yaw1 = Math.atan2(-vx, -vz);
+    const yaw2 = Math.atan2(-vx2, -vz2);
+    let dYaw = yaw2 - yaw1;
+    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+
+    const bankRoll = clamp(-dYaw * 9.0, -0.34, 0.34);
+    const pitchTilt = -0.18 + Math.sin(t * 0.7) * 0.04;
+    this.titleEuler.set(pitchTilt, yaw1, bankRoll, 'YXZ');
+    this.droneRoot.quaternion.setFromEuler(this.titleEuler);
+
+    for (let i = 0; i < 4; i++) {
+      const dir = i % 2 === 0 ? 1 : -1;
+      this.rotors[i].rotation.y += dir * 950 * dt * 0.25;
+    }
+
+    // Slow orbiting chase-flythrough camera keeping the drifting drone framed slightly right-of-center
+    const fwdLen = Math.hypot(vx, vz) || 1;
+    const fx = vx / fwdLen;
+    const fz = vz / fwdLen;
+    const rx = -fz;
+    const rz = fx;
+    const orbitDrift = Math.sin(t * 0.17) * 2.2;
+
+    const camX = this.tmpPos.x - fx * 6.8 + rx * (2.6 + orbitDrift);
+    const camZ = this.tmpPos.z - fz * 6.8 + rz * (2.6 + orbitDrift);
+    const camGround = this.terrainGrid
+      ? sampleTerrainHeight(this.terrainGrid, camX, -camZ)
+      : 0;
+    const camY = Math.max(this.tmpPos.y + 2.1 + Math.cos(t * 0.23) * 0.9, camGround + 6.0);
+
+    this.titleCamera.position.set(camX, camY, camZ);
+    this.titleCamera.lookAt(
+      this.tmpPos.x + fx * 14 - rx * 1.4,
+      this.tmpPos.y - 1.2,
+      this.tmpPos.z + fz * 14 - rz * 1.4,
+    );
+
+    if (this.beaconMesh) this.beaconMesh.visible = false;
+    if (this.objectivePadRing) this.objectivePadRing.visible = false;
+    if (this.mapSearchCircleMesh) this.mapSearchCircleMesh.visible = false;
+    if (this.mapSearchBorderMesh) this.mapSearchBorderMesh.visible = false;
+
+    this.renderer.render(this.scene, this.titleCamera);
+  }
+
   render(frameDt: number): Float64Array | null {
+    if (this.titleCinematic) {
+      this.renderTitleCinematic(frameDt);
+      return null;
+    }
+
     const st = this.getInterpolatedState();
     if (!st) {
       this.renderer.render(this.scene, this.chaseCamera);
@@ -723,7 +886,8 @@ export class DroneScene {
 
     // Speed-scaled FPV FOV
     const speed = Math.hypot(st[STATE_IDX.VX], st[STATE_IDX.VY], st[STATE_IDX.VZ]);
-    const targetFov = clamp(this.baseFovDeg + Math.min(18, speed * 0.45), 60, 145);
+    const fovBoost = this.speedFovEnabled ? Math.min(this.speedFovMaxDeg, speed * 0.45) : 0;
+    const targetFov = clamp(this.baseFovDeg + fovBoost, 60, 145);
     this.currentFovDeg += (targetFov - this.currentFovDeg) * (1 - Math.exp(-frameDt * 8));
     if (Math.abs(this.fpvCamera.fov - this.currentFovDeg) > 0.05) {
       this.fpvCamera.fov = this.currentFovDeg;

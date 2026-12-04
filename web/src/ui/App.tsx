@@ -3,19 +3,27 @@ import { HudOverlay, type MissionHudView, type TelemetryView } from '../hud/HudO
 import type {
   AppSettings,
   CameraMode,
+  ForestDensity,
   HintTier,
   SimBackend,
   TargetZone,
+  TimeOfDay,
 } from '../sim/protocol';
 import type { ContractResult, ContractSpec } from '../game/contracts';
 import type { WorldMeta } from '../game/world';
 import { BriefingModal } from './BriefingModal';
 import { ContractBoard } from './ContractBoard';
+import { ControlsGuideModal } from './ControlsGuideModal';
+import { CreditsModal } from './CreditsModal';
+import { FreeFlightModal } from './FreeFlightModal';
 import { LoadingOverlay } from './LoadingOverlay';
+import { PauseMenu } from './PauseMenu';
 import { ResultScreen } from './ResultScreen';
-import { SettingsPanel } from './SettingsPanel';
+import { SettingsPanel, type SettingsTab } from './SettingsPanel';
+import { TitleScreen } from './TitleScreen';
 
 export interface AppProps {
+  version: string;
   telemetry: TelemetryView;
   mission: MissionHudView;
   settings: AppSettings;
@@ -27,17 +35,30 @@ export interface AppProps {
   worldVersion: number;
   fogResetKey: number;
   worldMeta: WorldMeta | null;
+  worldReady: boolean;
   loadingStage: string;
   currentSeed: number;
   contracts: ContractSpec[];
   selectedContract: ContractSpec | null;
   lastResult: ContractResult | null;
   targetZone: TargetZone | null;
+  pauseOpen: boolean;
   settingsOpen: boolean;
+  settingsInitialTab: SettingsTab;
+  controlsGuideOpen: boolean;
+  creditsOpen: boolean;
+  freeFlightSetupOpen: boolean;
   onSettingsChange: (next: AppSettings) => void;
-  onSettingsToggle: (open: boolean) => void;
+  onSettingsToggle: (open: boolean, tab?: SettingsTab) => void;
+  onPauseToggle: (open: boolean) => void;
+  onControlsGuideToggle: (open: boolean) => void;
+  onCreditsToggle: (open: boolean) => void;
+  onFreeFlightSetupToggle: (open: boolean) => void;
+  onCaptureKeyChange: (capturing: boolean) => void;
   onResetDefaults: () => void;
   onResetFlight: () => void;
+  onPlayFromTitle: () => void;
+  onQuitToTitle: () => void;
   onSelectContract: (contract: ContractSpec) => void;
   onRefreshContracts: () => void;
   onRegenerateWorld: (nextSeed: number) => void;
@@ -46,11 +67,22 @@ export interface AppProps {
   onBackToBoard: () => void;
   onRetryContract: () => void;
   onFreeFlight: () => void;
+  onLaunchCustomFreeFlight: (
+    seed: number,
+    forestDensity: ForestDensity,
+    timeOfDay: TimeOfDay,
+  ) => void;
   onToggleAudioMute: () => void;
   onToggleMinimapRotate: () => void;
+  onHoverBlip: () => void;
+  onClickBlip: () => void;
+  onBackBlip: () => void;
+  onLockedBlip: () => void;
+  onUnlockAudio: () => void;
 }
 
 export const App: React.FC<AppProps> = ({
+  version,
   telemetry,
   mission,
   settings,
@@ -62,17 +94,30 @@ export const App: React.FC<AppProps> = ({
   worldVersion,
   fogResetKey,
   worldMeta,
+  worldReady,
   loadingStage,
   currentSeed,
   contracts,
   selectedContract,
   lastResult,
   targetZone,
+  pauseOpen,
   settingsOpen,
+  settingsInitialTab,
+  controlsGuideOpen,
+  creditsOpen,
+  freeFlightSetupOpen,
   onSettingsChange,
   onSettingsToggle,
+  onPauseToggle,
+  onControlsGuideToggle,
+  onCreditsToggle,
+  onFreeFlightSetupToggle,
+  onCaptureKeyChange,
   onResetDefaults,
   onResetFlight,
+  onPlayFromTitle,
+  onQuitToTitle,
   onSelectContract,
   onRefreshContracts,
   onRegenerateWorld,
@@ -81,17 +126,34 @@ export const App: React.FC<AppProps> = ({
   onBackToBoard,
   onRetryContract,
   onFreeFlight,
+  onLaunchCustomFreeFlight,
   onToggleAudioMute,
   onToggleMinimapRotate,
+  onHoverBlip,
+  onClickBlip,
+  onBackBlip,
+  onLockedBlip,
+  onUnlockAudio,
 }) => {
-  const showBoard = mission.phase === 'board' && !settingsOpen;
-  const showBriefing = mission.phase === 'briefing' && !settingsOpen;
+  const anySubModalOpen =
+    settingsOpen || controlsGuideOpen || creditsOpen || freeFlightSetupOpen;
+
+  const showTitle = mission.phase === 'title' && !anySubModalOpen;
+  const showBoard = mission.phase === 'board' && !anySubModalOpen;
+  const showBriefing = mission.phase === 'briefing' && !anySubModalOpen;
   const showResult =
-    (mission.phase === 'delivered' || mission.phase === 'failed') && !settingsOpen;
+    (mission.phase === 'delivered' || mission.phase === 'failed') && !anySubModalOpen;
+  const showPause =
+    pauseOpen &&
+    !anySubModalOpen &&
+    (mission.phase === 'fly_pickup' ||
+      mission.phase === 'fly_delivery' ||
+      mission.phase === 'free_flight');
+  const showHud = mission.phase !== 'loading' && mission.phase !== 'title';
 
   return (
     <>
-      {mission.phase !== 'loading' && (
+      {showHud && (
         <HudOverlay
           telemetry={telemetry}
           mission={mission}
@@ -108,13 +170,44 @@ export const App: React.FC<AppProps> = ({
           fogResetKey={fogResetKey}
           lake={worldMeta?.lake ?? null}
           targetZone={targetZone}
-          onOpenSettings={() => onSettingsToggle(true)}
-          onOpenBoard={onBackToBoard}
+          onOpenSettings={() => {
+            onClickBlip();
+            onSettingsToggle(true, 'handling');
+          }}
+          onOpenPause={() => {
+            onClickBlip();
+            onPauseToggle(true);
+          }}
+          onOpenBoard={() => {
+            onClickBlip();
+            onBackToBoard();
+          }}
           onToggleAudioMute={onToggleAudioMute}
           onToggleMinimapRotate={onToggleMinimapRotate}
           onReset={onResetFlight}
         />
       )}
+
+      <TitleScreen
+        open={showTitle}
+        version={version}
+        worldReady={worldReady}
+        loadingStage={loadingStage}
+        seed={currentSeed}
+        backend={backend}
+        audioMuted={settings.audioMuted}
+        onPlay={onPlayFromTitle}
+        onFreeFlight={() => onFreeFlightSetupToggle(true)}
+        onSettings={() => onSettingsToggle(true, 'controls')}
+        onControls={() => onControlsGuideToggle(true)}
+        onCredits={() => onCreditsToggle(true)}
+        onQuit={onQuitToTitle}
+        onToggleMute={onToggleAudioMute}
+        onHoverBlip={onHoverBlip}
+        onClickBlip={onClickBlip}
+        onLockedBlip={onLockedBlip}
+        onUnlockAudio={onUnlockAudio}
+      />
 
       <LoadingOverlay
         open={mission.phase === 'loading'}
@@ -127,35 +220,121 @@ export const App: React.FC<AppProps> = ({
         worldMeta={worldMeta}
         contracts={contracts}
         hintTier={settings.hintTier}
-        onSelectContract={onSelectContract}
-        onRefreshContracts={onRefreshContracts}
-        onRegenerateWorld={onRegenerateWorld}
-        onHintTierChange={onHintTierChange}
-        onOpenSettings={() => onSettingsToggle(true)}
-        onFreeFlight={onFreeFlight}
+        onSelectContract={(c) => {
+          onClickBlip();
+          onSelectContract(c);
+        }}
+        onRefreshContracts={() => {
+          onClickBlip();
+          onRefreshContracts();
+        }}
+        onRegenerateWorld={(s) => {
+          onClickBlip();
+          onRegenerateWorld(s);
+        }}
+        onHintTierChange={(t) => {
+          onClickBlip();
+          onHintTierChange(t);
+        }}
+        onOpenSettings={() => {
+          onClickBlip();
+          onSettingsToggle(true, 'navigation');
+        }}
+        onFreeFlight={() => {
+          onClickBlip();
+          onFreeFlight();
+        }}
+        onBackToTitle={() => {
+          onBackBlip();
+          onQuitToTitle();
+        }}
       />
 
       <BriefingModal
         open={showBriefing}
         contract={selectedContract}
         hintTier={settings.hintTier}
-        onStart={onStartContract}
-        onBack={onBackToBoard}
+        onStart={() => {
+          onClickBlip();
+          onStartContract();
+        }}
+        onBack={() => {
+          onBackBlip();
+          onBackToBoard();
+        }}
       />
 
       <ResultScreen
         open={showResult}
         result={lastResult}
-        onRetry={onRetryContract}
-        onBackToBoard={onBackToBoard}
+        onRetry={() => {
+          onClickBlip();
+          onRetryContract();
+        }}
+        onBackToBoard={() => {
+          onClickBlip();
+          onBackToBoard();
+        }}
+      />
+
+      <PauseMenu
+        open={showPause}
+        isContract={selectedContract !== null && mission.phase !== 'free_flight'}
+        contractTitle={selectedContract?.title ?? null}
+        onResume={() => onPauseToggle(false)}
+        onRestart={() => {
+          onPauseToggle(false);
+          onResetFlight();
+        }}
+        onSettings={() => onSettingsToggle(true, 'handling')}
+        onControls={() => onControlsGuideToggle(true)}
+        onQuitToTitle={onQuitToTitle}
+        onHoverBlip={onHoverBlip}
+        onClickBlip={onClickBlip}
+        onBackBlip={onBackBlip}
+        onUnlockAudio={onUnlockAudio}
+      />
+
+      <FreeFlightModal
+        open={freeFlightSetupOpen}
+        currentSeed={currentSeed}
+        forestDensity={settings.freeFlightForestDensity}
+        timeOfDay={settings.freeFlightTimeOfDay}
+        onLaunch={onLaunchCustomFreeFlight}
+        onBack={() => onFreeFlightSetupToggle(false)}
+        onClickBlip={onClickBlip}
+        onBackBlip={onBackBlip}
+      />
+
+      <ControlsGuideModal
+        open={controlsGuideOpen}
+        keybinds={settings.keybinds}
+        onClose={() => onControlsGuideToggle(false)}
+        onOpenRebind={() => {
+          onControlsGuideToggle(false);
+          onSettingsToggle(true, 'controls');
+        }}
+        onClickBlip={onClickBlip}
+        onBackBlip={onBackBlip}
+      />
+
+      <CreditsModal
+        open={creditsOpen}
+        version={version}
+        onClose={() => onCreditsToggle(false)}
+        onBackBlip={onBackBlip}
       />
 
       <SettingsPanel
         open={settingsOpen}
+        initialTab={settingsInitialTab}
         settings={settings}
         onChange={onSettingsChange}
         onClose={() => onSettingsToggle(false)}
         onResetDefaults={onResetDefaults}
+        onCaptureKeyChange={onCaptureKeyChange}
+        onClickBlip={onClickBlip}
+        onBackBlip={onBackBlip}
       />
     </>
   );

@@ -37,7 +37,7 @@ export const BriefingModal: React.FC<BriefingModalProps> = ({
 
   return (
     <div className="modal-backdrop">
-      <div className="briefing-modal">
+      <div className="briefing-modal screen-fade">
         <div className="settings-hdr">
           <div>
             <h2>MISSION BRIEFING: {contract.title}</h2>

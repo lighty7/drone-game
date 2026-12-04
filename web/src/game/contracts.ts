@@ -12,6 +12,7 @@ export const PAD_HOLD_REQUIRED_S = 1.5;
 
 export type GamePhase =
   | 'loading'
+  | 'title'
   | 'board'
   | 'briefing'
   | 'fly_pickup'

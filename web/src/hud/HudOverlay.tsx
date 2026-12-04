@@ -70,6 +70,7 @@ interface HudOverlayProps {
   lake: WorldMeta['lake'] | null;
   targetZone: TargetZone | null;
   onOpenSettings: () => void;
+  onOpenPause?: () => void;
   onOpenBoard: () => void;
   onToggleAudioMute: () => void;
   onToggleMinimapRotate: () => void;
@@ -100,6 +101,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   lake,
   targetZone,
   onOpenSettings,
+  onOpenPause,
   onOpenBoard,
   onToggleAudioMute,
   onToggleMinimapRotate,
@@ -154,6 +156,11 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           <button type="button" className="hud-btn" onClick={onOpenSettings} title="Settings (Tab)">
             SETTINGS [TAB]
           </button>
+          {onOpenPause && (
+            <button type="button" className="hud-btn" onClick={onOpenPause} title="Pause Menu (Esc)">
+              PAUSE [ESC]
+            </button>
+          )}
         </div>
       </div>
 

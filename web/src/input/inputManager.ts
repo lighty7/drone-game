@@ -1,17 +1,21 @@
-import type { ControlInput, FlightMode } from '../sim/protocol';
+import {
+  DEFAULT_KEYBINDS,
+  type ControlInput,
+  type FlightMode,
+  type KeyBindings,
+} from '../sim/protocol';
 
-const ATTACK_TAU_S = 0.15;
-const RELEASE_TAU_S = 0.08;
-const GAMEPAD_DEADZONE = 0.05;
+const BASE_ATTACK_TAU_S = 0.15;
+const BASE_RELEASE_TAU_S = 0.08;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function applyDeadzone(raw: number, dz = GAMEPAD_DEADZONE): number {
+function applyDeadzone(raw: number, dz: number): number {
   const abs = Math.abs(raw);
   if (abs <= dz) return 0;
-  return Math.sign(raw) * ((abs - dz) / (1 - dz));
+  return Math.sign(raw) * ((abs - dz) / Math.max(0.05, 1 - dz));
 }
 
 export function applyExpo(val: number, expo: number): number {
@@ -19,12 +23,15 @@ export function applyExpo(val: number, expo: number): number {
   return val * (1 - e) + val * val * val * e;
 }
 
-function expSmoothAxis(current: number, target: number, dt: number): number {
+function expSmoothAxis(current: number, target: number, dt: number, smoothingScale: number): number {
+  if (smoothingScale <= 0.05) {
+    return target;
+  }
   const attacking =
     Math.abs(target) > Math.abs(current) ||
     (target !== 0 && Math.sign(target) !== Math.sign(current));
-  const tau = attacking ? ATTACK_TAU_S : RELEASE_TAU_S;
-  const alpha = 1 - Math.exp(-Math.max(0, dt) / tau);
+  const tau = (attacking ? BASE_ATTACK_TAU_S : BASE_RELEASE_TAU_S) * smoothingScale;
+  const alpha = 1 - Math.exp(-Math.max(0, dt) / Math.max(0.004, tau));
   const next = current + (target - current) * alpha;
   return Math.abs(next) < 1e-4 && target === 0 ? 0 : next;
 }
@@ -34,6 +41,16 @@ export interface InputCallbacks {
   onCameraCycle: () => void;
   onReset: () => void;
   onToggleSettings: () => void;
+  onTogglePause: () => void;
+}
+
+export interface InputConfig {
+  expo: number;
+  keyboardSmoothing: number;
+  gamepadCenterHover: boolean;
+  gamepadDeadzone: number;
+  gamepadExpo: number;
+  keybinds: KeyBindings;
 }
 
 export class InputManager {
@@ -46,7 +63,14 @@ export class InputManager {
   private kbThrottleStick = 0; // [-1, 1], 0 -> 0.5 hover
 
   private expo = 0.25;
+  private keyboardSmoothing = 1.0;
   private gamepadCenterHover = true;
+  private gamepadDeadzone = 0.05;
+  private gamepadExpo = 0.25;
+  private keybinds: KeyBindings = { ...DEFAULT_KEYBINDS };
+
+  private flightActive = false;
+  private captureMode = false;
   private activeSource: 'keyboard' | 'gamepad' = 'keyboard';
   private lastGamepadButtons: boolean[] = [];
 
@@ -63,9 +87,28 @@ export class InputManager {
     window.removeEventListener('blur', this.handleBlur);
   }
 
-  setConfig(expo: number, gamepadCenterHover: boolean): void {
-    this.expo = clamp(expo, 0, 0.95);
-    this.gamepadCenterHover = gamepadCenterHover;
+  setConfig(cfg: InputConfig): void {
+    this.expo = clamp(cfg.expo, 0, 0.95);
+    this.keyboardSmoothing = clamp(cfg.keyboardSmoothing, 0, 2.5);
+    this.gamepadCenterHover = cfg.gamepadCenterHover;
+    this.gamepadDeadzone = clamp(cfg.gamepadDeadzone, 0, 0.35);
+    this.gamepadExpo = clamp(cfg.gamepadExpo, 0, 0.95);
+    this.keybinds = { ...DEFAULT_KEYBINDS, ...cfg.keybinds };
+  }
+
+  setFlightActive(active: boolean): void {
+    this.flightActive = active;
+    if (!active) {
+      this.keys.clear();
+      this.kbPitch = 0;
+      this.kbRoll = 0;
+      this.kbYaw = 0;
+      this.kbThrottleStick = 0;
+    }
+  }
+
+  setCaptureMode(capturing: boolean): void {
+    this.captureMode = capturing;
   }
 
   getActiveSource(): 'keyboard' | 'gamepad' {
@@ -83,7 +126,12 @@ export class InputManager {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.captureMode) return;
     if (this.isTypingTarget(e.target)) return;
+
+    if (!this.flightActive) {
+      return;
+    }
 
     if (
       e.code === 'Space' ||
@@ -100,26 +148,20 @@ export class InputManager {
 
     if (e.repeat) return;
 
-    switch (e.code) {
-      case 'Digit1':
-        this.callbacks.onModeChange(0);
-        break;
-      case 'Digit2':
-        this.callbacks.onModeChange(1);
-        break;
-      case 'Digit3':
-        this.callbacks.onModeChange(2);
-        break;
-      case 'KeyC':
-        this.callbacks.onCameraCycle();
-        break;
-      case 'KeyR':
-        this.callbacks.onReset();
-        break;
-      case 'Tab':
-      case 'Escape':
-        this.callbacks.onToggleSettings();
-        break;
+    if (e.code === this.keybinds.modeAngle) {
+      this.callbacks.onModeChange(0);
+    } else if (e.code === this.keybinds.modeGps) {
+      this.callbacks.onModeChange(1);
+    } else if (e.code === this.keybinds.modeAcro) {
+      this.callbacks.onModeChange(2);
+    } else if (e.code === this.keybinds.cycleCamera) {
+      this.callbacks.onCameraCycle();
+    } else if (e.code === this.keybinds.resetFlight) {
+      this.callbacks.onReset();
+    } else if (e.code === this.keybinds.pause || e.code === 'Escape') {
+      this.callbacks.onTogglePause();
+    } else if (e.code === 'Tab') {
+      this.callbacks.onToggleSettings();
     }
   };
 
@@ -155,19 +197,22 @@ export class InputManager {
     }
     if (!pad || pad.axes.length < 4) return null;
 
-    // Button edges on gamepad (Start/Select/Y/X style helpers)
     const btns = pad.buttons.map((b) => b.pressed);
     const pressedNow = (idx: number) => Boolean(btns[idx] && !this.lastGamepadButtons[idx]);
-    if (pressedNow(3)) this.callbacks.onCameraCycle();
-    if (pressedNow(9)) this.callbacks.onToggleSettings();
-    if (pressedNow(8)) this.callbacks.onReset();
+    if (this.flightActive) {
+      if (pressedNow(3)) this.callbacks.onCameraCycle();
+      if (pressedNow(9)) this.callbacks.onTogglePause();
+      if (pressedNow(8)) this.callbacks.onReset();
+    }
     this.lastGamepadButtons = btns;
 
+    if (!this.flightActive) return null;
+
     // Mode 2 mapping: Left X = Yaw, Left Y = Throttle, Right X = Roll, Right Y = Pitch
-    const rawYaw = applyDeadzone(pad.axes[0] ?? 0);
-    const rawThr = applyDeadzone(-(pad.axes[1] ?? 0));
-    const rawRoll = applyDeadzone(pad.axes[2] ?? 0);
-    const rawPitch = applyDeadzone(-(pad.axes[3] ?? 0));
+    const rawYaw = applyDeadzone(pad.axes[0] ?? 0, this.gamepadDeadzone);
+    const rawThr = applyDeadzone(-(pad.axes[1] ?? 0), this.gamepadDeadzone);
+    const rawRoll = applyDeadzone(pad.axes[2] ?? 0, this.gamepadDeadzone);
+    const rawPitch = applyDeadzone(-(pad.axes[3] ?? 0), this.gamepadDeadzone);
 
     const hasMotion =
       Math.abs(rawYaw) > 0 ||
@@ -183,13 +228,13 @@ export class InputManager {
       this.activeSource = 'gamepad';
     }
 
-    const roll = clamp(applyExpo(rawRoll, this.expo), -1, 1);
-    const pitch = clamp(applyExpo(rawPitch, this.expo), -1, 1);
-    const yaw = clamp(applyExpo(rawYaw, this.expo), -1, 1);
+    const roll = clamp(applyExpo(rawRoll, this.gamepadExpo), -1, 1);
+    const pitch = clamp(applyExpo(rawPitch, this.gamepadExpo), -1, 1);
+    const yaw = clamp(applyExpo(rawYaw, this.gamepadExpo), -1, 1);
 
     let throttle: number;
     if (this.gamepadCenterHover) {
-      throttle = clamp(0.5 + 0.5 * applyExpo(rawThr, this.expo), 0, 1);
+      throttle = clamp(0.5 + 0.5 * applyExpo(rawThr, this.gamepadExpo), 0, 1);
     } else {
       const norm = clamp((rawThr + 1) * 0.5, 0, 1);
       throttle = norm;
@@ -199,10 +244,30 @@ export class InputManager {
   }
 
   sample(dt: number): ControlInput {
-    const targetPitch = this.axisFromKeys(['KeyW', 'ArrowUp'], ['KeyS', 'ArrowDown']);
-    const targetRoll = this.axisFromKeys(['KeyD'], ['KeyA']);
-    const targetYaw = this.axisFromKeys(['KeyE', 'ArrowRight'], ['KeyQ', 'ArrowLeft']);
-    const targetThr = this.axisFromKeys(['Space'], ['ShiftLeft', 'ShiftRight']);
+    if (!this.flightActive) {
+      this.sampleGamepad();
+      return { throttle: 0.5, roll: 0, pitch: 0, yaw: 0 };
+    }
+
+    const boundCodes = new Set(Object.values(this.keybinds));
+    const pitchFwd = [this.keybinds.pitchForward, ...(boundCodes.has('ArrowUp') ? [] : ['ArrowUp'])];
+    const pitchBack = [this.keybinds.pitchBack, ...(boundCodes.has('ArrowDown') ? [] : ['ArrowDown'])];
+    const rollLeft = [this.keybinds.rollLeft];
+    const rollRight = [this.keybinds.rollRight];
+    const yawLeft = [this.keybinds.yawLeft, ...(boundCodes.has('ArrowLeft') ? [] : ['ArrowLeft'])];
+    const yawRight = [this.keybinds.yawRight, ...(boundCodes.has('ArrowRight') ? [] : ['ArrowRight'])];
+    const thrUp = [this.keybinds.throttleUp];
+    const thrDown = [
+      this.keybinds.throttleDown,
+      ...(this.keybinds.throttleDown === 'ShiftLeft' && !boundCodes.has('ShiftRight')
+        ? ['ShiftRight']
+        : []),
+    ];
+
+    const targetPitch = this.axisFromKeys(pitchFwd, pitchBack);
+    const targetRoll = this.axisFromKeys(rollRight, rollLeft);
+    const targetYaw = this.axisFromKeys(yawRight, yawLeft);
+    const targetThr = this.axisFromKeys(thrUp, thrDown);
 
     const anyKeyboardAxis =
       targetPitch !== 0 || targetRoll !== 0 || targetYaw !== 0 || targetThr !== 0;
@@ -211,10 +276,15 @@ export class InputManager {
       this.activeSource = 'keyboard';
     }
 
-    this.kbPitch = expSmoothAxis(this.kbPitch, targetPitch, dt);
-    this.kbRoll = expSmoothAxis(this.kbRoll, targetRoll, dt);
-    this.kbYaw = expSmoothAxis(this.kbYaw, targetYaw, dt);
-    this.kbThrottleStick = expSmoothAxis(this.kbThrottleStick, targetThr, dt);
+    this.kbPitch = expSmoothAxis(this.kbPitch, targetPitch, dt, this.keyboardSmoothing);
+    this.kbRoll = expSmoothAxis(this.kbRoll, targetRoll, dt, this.keyboardSmoothing);
+    this.kbYaw = expSmoothAxis(this.kbYaw, targetYaw, dt, this.keyboardSmoothing);
+    this.kbThrottleStick = expSmoothAxis(
+      this.kbThrottleStick,
+      targetThr,
+      dt,
+      this.keyboardSmoothing,
+    );
 
     const gp = this.sampleGamepad();
     if (gp && !anyKeyboardAxis && this.activeSource === 'gamepad') {

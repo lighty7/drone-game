@@ -34,7 +34,7 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
 
   return (
     <div className="modal-backdrop">
-      <div className="result-modal">
+      <div className="result-modal screen-fade">
         <div className="settings-hdr">
           <div>
             <h2 className={isSuccess ? 'text-ok' : 'text-danger'}>
